@@ -1,0 +1,84 @@
+{
+  "target_platform": "rv1126b",
+  "quantized": false,
+  "batch": 1,
+  "toolkit": "2.3.2",
+  "models": [
+    {
+      "name": "docaligner",
+      "source_sha256": "32d186080ce16442674d4c0eaaaaac878eea289b56a8d1284f05fff1ff42e220",
+      "input_shape": [
+        1,
+        3,
+        256,
+        256
+      ],
+      "config": {
+        "target_platform": "rv1126b",
+        "mean_values": [
+          [
+            0,
+            0,
+            0
+          ]
+        ],
+        "std_values": [
+          [
+            255,
+            255,
+            255
+          ]
+        ]
+      },
+      "output": "docaligner-rv1126b-fp16.rknn",
+      "sha256": "11124b5688bc0351e8ceabb41a2af10a3531297d6d86b598ff5471c21c26ce08",
+      "bytes": 5927695
+    },
+    {
+      "name": "det",
+      "source_sha256": "55a2092c7068bc8e9c79e4564958beaacdd66e802fd2eeffbba7604003dbb5c2",
+      "input_shape": [
+        1,
+        3,
+        480,
+        480
+      ],
+      "config": {
+        "target_platform": "rv1126b",
+        "mean_values": [
+          [
+            123.675,
+            116.28,
+            103.53
+          ]
+        ],
+        "std_values": [
+          [
+            58.395,
+            57.12,
+            57.375
+          ]
+        ]
+      },
+      "output": "det-rv1126b-fp16.rknn",
+      "sha256": "e3b02b52a6b5c04fbfd252b53d067f072fe6aacc410ee12780341a9c54e1e867",
+      "bytes": 3556092
+    },
+    {
+      "name": "rec",
+      "source_sha256": "72203cfec54b505c355f5dfd9a487fb8db0799d70b59beb86111fbe60508b1a1",
+      "input_shape": [
+        1,
+        3,
+        48,
+        320
+      ],
+      "config": {
+        "target_platform": "rv1126b"
+      },
+      "output": "rec-rv1126b-fp16.rknn",
+      "sha256": "bd6cd86d043e814288a12a373c8377ac0dc3bd68cf8f11d65525b2d037a448ac",
+      "bytes": 7191802
+    }
+  ]
+}

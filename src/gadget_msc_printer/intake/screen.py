@@ -1,0 +1,240 @@
+"""Small status display: landscape layout, clockwise rotation, no image history."""
+from __future__ import annotations
+
+from functools import lru_cache
+import io
+from pathlib import Path
+import socket
+import struct
+import time
+
+from PIL import Image, ImageDraw, ImageFont
+
+from .config import RUN, ConfigStore
+from .controller import read_json
+from .report_activity import notification
+
+STATES = {
+    'starting': ('正在启动', '#a3b2be', 'clock', None),
+    'waiting_paper': ('等待申请单', '#76ddc3', 'paper', 0),
+    'paper_moving': ('等待纸张稳定', '#f2ca79', 'clock', 1),
+    'recognizing': ('识别分析中', '#87baff', 'scan', 2),
+    'waiting_entry': ('等待信息确认', '#f2ca79', 'confirm', 3),
+    'entering': ('信息录入中', '#87baff', 'send', 3),
+    'complete': ('录入完成，请取走', '#76ddc3', 'check', 3),
+    'exception': ('识别异常', '#ff919a', 'alert', None),
+    'disabled': ('识别已关闭', '#a3b2be', 'pause', None),
+}
+ERROR_TITLES = {
+    'camera_unavailable': '摄像头未就绪',
+    'paper_not_detected': '未检测到申请单',
+    'manual_capture_not_started': '采集未启动',
+    'field_validation_failed': '信息校验未通过',
+    'configuration_changed': '配置已切换，请重新放纸',
+    'hid_KeyboardFeedbackError': '键盘反馈异常',
+    'ocr_failed': '识别失败，请重新放纸',
+    'no_ocr_text': '未识别到文字',
+}
+CONFIRM_HINTS = {
+    'usb_disconnected': '请连接电脑 USB 后再按键',
+    'hid_disabled': '请切换到带键鼠的 USB 模式',
+    'usb_busy': '正在接收报告，请稍后再按键',
+    'entry_actions_not_configured': '请在管理网页配置填写动作',
+}
+TOASTS = {
+    'receiving': ('报告接收中', '#87baff', '#132238', 'paper'),
+    'uploading': ('报告上传中', '#87baff', '#132238', 'send'),
+    'success': ('上传成功', '#76ddc3', '#102820', 'check'),
+    'failed': ('上传失败', '#ff919a', '#331d24', 'alert'),
+}
+
+
+@lru_cache(maxsize=64)
+def font(size, heavy=False):
+    weighted = ('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', 'C:/Windows/Fonts/msyhbd.ttc') if heavy else ()
+    for name in (*weighted, '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
+                 '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+                 '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+                 'C:/Windows/Fonts/msyh.ttc'):
+        if Path(name).exists(): return ImageFont.truetype(name, size)
+    return ImageFont.load_default()
+
+
+def board_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+            connection.connect(('198.51.100.1', 9))
+            return connection.getsockname()[0]
+    except OSError:
+        return '未联网'
+
+
+def required_values(status):
+    labels, fields = status.get('field_labels', {}), status.get('fields', {})
+    return [(labels.get(key, key), str(fields[key]['value']).strip())
+            for key in status.get('required_fields', []) if key in fields
+            and fields[key].get('value') is not None and str(fields[key]['value']).strip()]
+
+
+def icon(draw, center, kind, color, radius):
+    x, y = center
+    pen = max(2, radius // 5)
+    if kind == 'paper':
+        draw.rounded_rectangle((x-radius+2, y-radius, x+radius-2, y+radius), radius=3, outline=color, width=pen)
+        for offset in (-3, 3):
+            draw.line((x-radius+6, y+offset, x+radius-6, y+offset), fill=color, width=pen)
+    elif kind == 'clock':
+        draw.ellipse((x-radius, y-radius, x+radius, y+radius), outline=color, width=pen)
+        draw.line((x, y-radius//2, x, y, x+radius//2, y+radius//3), fill=color, width=pen, joint='curve')
+    elif kind == 'scan':
+        for horizontal, vertical in ((-1,-1), (1,-1), (-1,1), (1,1)):
+            edge_x, edge_y = x + horizontal*radius, y + vertical*radius
+            draw.line((edge_x-horizontal*6, edge_y, edge_x, edge_y, edge_x, edge_y-vertical*6), fill=color, width=pen)
+        draw.line((x-radius+2, y, x+radius-2, y), fill=color, width=pen)
+    elif kind in ('check', 'confirm'):
+        if kind == 'confirm':
+            draw.rounded_rectangle((x-radius, y-radius, x+radius, y+radius), radius=5, outline=color, width=pen)
+        draw.line((x-radius//2, y, x-2, y+radius//3, x+radius//2, y-radius//3), fill=color, width=pen, joint='curve')
+    elif kind == 'send':
+        draw.line((x-radius//2, y-2, x, y-radius+2, x+radius//2, y-2), fill=color, width=pen, joint='curve')
+        draw.line((x, y-radius+2, x, y+radius-2), fill=color, width=pen)
+    elif kind == 'alert':
+        draw.ellipse((x-radius, y-radius, x+radius, y+radius), outline=color, width=pen)
+        draw.line((x, y-radius//2, x, y+1), fill=color, width=pen)
+        draw.ellipse((x-1, y+radius//3, x+1, y+radius//3+2), fill=color)
+    else:
+        for offset in (-3, 3):
+            draw.line((x+offset, y-radius//2, x+offset, y+radius//2), fill=color, width=pen)
+
+
+def render(status, size=(552, 368), field_page=0, now=None):
+    width, height = size
+    image = Image.new('RGB', size, '#000000')
+    draw = ImageDraw.Draw(image)
+    margin = 24 if width >= 480 else 18
+    right = width - margin
+    phase = status.get('phase', 'starting')
+    title, accent, symbol, step = STATES.get(phase, STATES['starting'])
+    reason = status.get('reason', '')
+    confirming = phase == 'waiting_entry'
+    if phase == 'waiting_paper' and reason == 'press_enter_to_recognize':
+        title, symbol = '按键开始识别', 'confirm'
+    elif phase == 'exception':
+        title = ERROR_TITLES.get(reason, title)
+
+    def line(text, x, y, pixels, color, available, *, minimum=16, heavy=False, align_right=False):
+        text = str(text)
+        if not text:
+            return
+        while draw.textlength(text, font=font(pixels, heavy)) > available and pixels > minimum:
+            pixels -= 1
+        face = font(pixels, heavy)
+        if draw.textlength(text, font=face) > available:
+            while text and draw.textlength(text + '…', font=face) > available:
+                text = text[:-1]
+            text += '…'
+        left, top, text_right, bottom = draw.textbbox((0, 0), text, font=face)
+        draw.text((x - (text_right if align_right else left), y - (top + bottom)//2), text, font=face, fill=color)
+
+    center_y = 69 if confirming else height//2 - 12
+    icon_x = right - 28
+    icon_size = 25 if width >= 480 else 21
+    draw.rounded_rectangle((icon_x-icon_size, center_y-icon_size, icon_x+icon_size, center_y+icon_size),
+                           radius=11, fill='#131c22', outline='#27333a')
+    icon(draw, (icon_x, center_y), symbol, accent, 13)
+    line(title, margin, center_y, 54 if not confirming else 51, accent,
+         icon_x - icon_size - margin - 12, minimum=26, heavy=True)
+    if step is not None:
+        rail_y = 23 if confirming else center_y + 61
+        for index in range(4):
+            left = margin + index*30
+            progress = accent if index == step else '#45665f' if index < step else '#263239'
+            draw.rounded_rectangle((left, rail_y, left+23, rail_y+3), radius=1, fill=progress)
+
+    if confirming:
+        hint = CONFIRM_HINTS.get(reason, '请核对待录入信息，无误请按键')
+        line(hint, margin, 116, 25, '#d5dee4', right-margin, minimum=19)
+        fields = required_values(status)
+        pages = max(1, (len(fields)+1)//2)
+        page = field_page % pages
+        if pages > 1:
+            line(f'{page+1} / {pages}', right, 24, 16, '#a3b2be', 84, align_right=True)
+        label_width = min(128, width//4)
+        for index, (label, value) in enumerate(fields[page*2:page*2+2]):
+            top = 148 + index*66
+            draw.rounded_rectangle((margin, top, right, top+56), radius=10, fill='#11181e', outline='#25313a')
+            divider = margin + 19 + label_width
+            draw.line((divider, top+15, divider, top+41), fill='#35434e')
+            line(label, margin+14, top+28, 22, '#abbcc7', label_width-9)
+            line(value, divider+15, top+28, 32, '#f7fafc', right-divider-30, minimum=21, heavy=True)
+
+    toast = TOASTS.get(notification(status, time.time() if now is None else now))
+    draw.line((margin, height-32, right, height-32), fill='#252d34')
+    line('聚垒科技', margin, height-17, 17, '#a7b6c0', 110, heavy=True)
+    if toast:
+        text, tint, panel, glyph = toast
+        left, top = max(margin+110, right-280), height-78
+        draw.rounded_rectangle((left, top, right, height-5), radius=12, fill=panel, outline=tint)
+        icon(draw, (left+32, top+36), glyph, tint, 12)
+        line(text, left+61, top+36, 30, tint, right-left-73, heavy=True)
+    else:
+        line(status.get('ip_address') or '未联网', right, height-17, 17, '#a7b6c0', width//2, align_right=True)
+    return image
+
+
+def frame_image(status, rotation=270, framebuffer_size=(368, 552), field_page=0):
+    size = framebuffer_size[::-1] if rotation in (90, 270) else framebuffer_size
+    image = render(status, size, field_page)
+    return image.rotate(-rotation, expand=True) if rotation else image
+
+
+def png_preview(status, rotation=270):
+    image = frame_image(status, rotation)
+    output = io.BytesIO()
+    image.save(output, format='PNG')
+    return output.getvalue()
+
+
+def main():
+    import fcntl
+    # fbcon's blinking 8x16 cursor otherwise overwrites a rectangle of the
+    # application's framebuffer even while the console is routed to serial.
+    try: Path('/sys/class/graphics/fbcon/cursor_blink').write_text('0')
+    except OSError: pass
+    with open('/dev/fb0', 'r+b', buffering=0) as handle:
+        variable = fcntl.ioctl(handle, 0x4600, bytes(160))
+        fixed = fcntl.ioctl(handle, 0x4602, bytes(80))
+        width, height, _, _, xo, yo, bpp = struct.unpack_from('7I', variable)
+        stride = struct.unpack_from('I', fixed, 48)[0]
+        channels = [struct.unpack_from('3I', variable, 32 + i * 12)[:2] for i in range(3)]
+        if (width, height, bpp) != (368, 552, 32) or channels != [(16, 8), (8, 8), (0, 8)]:
+            raise RuntimeError('Expected 368x552 BGRA framebuffer')
+        previous = None
+        next_ip = 0.0
+        address = ''
+        previous_confirmation = None
+        page_started = time.monotonic()
+        while True:
+            status = read_json(RUN / 'status.json', {})
+            if time.time() - status.get('updated_at', 0) > 4:
+                status = dict(status, phase='exception', reason='camera_unavailable')
+            if time.monotonic() >= next_ip:
+                address = board_ip()
+                next_ip = time.monotonic() + 15
+            status['ip_address'] = address
+            rotation = ConfigStore().load()['display_rotation']
+            confirmation = status.get('capture_id') if status.get('phase') == 'waiting_entry' else None
+            if confirmation != previous_confirmation:
+                page_started = time.monotonic()
+                previous_confirmation = confirmation
+            image = frame_image(status, rotation, (width, height), int((time.monotonic() - page_started) // 4))
+            raw = image.convert('RGBA').tobytes('raw', 'BGRA')
+            if raw != previous:
+                for row in range(height):
+                    handle.seek((row + yo) * stride + xo * 4)
+                    handle.write(raw[row * width * 4:(row + 1) * width * 4])
+                previous = raw
+            time.sleep(.3)
+
+
+if __name__ == '__main__': main()

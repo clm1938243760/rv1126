@@ -1,0 +1,16 @@
+{
+  "name": "rec",
+  "source_sha256": "72203cfec54b505c355f5dfd9a487fb8db0799d70b59beb86111fbe60508b1a1",
+  "input_shape": [
+    1,
+    3,
+    48,
+    320
+  ],
+  "config": {
+    "target_platform": "rv1126b"
+  },
+  "output": "rec-rv1126b-fp16.rknn",
+  "sha256": "bd6cd86d043e814288a12a373c8377ac0dc3bd68cf8f11d65525b2d037a448ac",
+  "bytes": 7191802
+}

@@ -1,0 +1,22 @@
+[project]
+name = "gadget-msc-printer"
+version = "0.82.1"
+description = "Standalone USB mass-storage and printer gadget collector"
+requires-python = ">=3.9"
+dependencies = [
+  "Pillow>=9.5.0",
+  "PyYAML>=6.0",
+  "aiohttp>=3.8.0",
+]
+
+[project.optional-dependencies]
+pinyin-data = ["pypinyin==0.50.0"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.package-data]
+"gadget_msc_printer.intake" = ["pinyin.sqlite3", "pinyin-data-LICENSE.txt"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

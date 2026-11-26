@@ -1,0 +1,24 @@
+logLevel: info
+writeQueueSize: 128
+udpReadBufferSize: 0
+api: true
+apiAddress: 127.0.0.1:9996
+rtsp: true
+rtspAddress: 127.0.0.1:8555
+rtspTransports: [tcp]
+rtmp: false
+hls: false
+srt: false
+moq: false
+webrtc: true
+webrtcAddress: 127.0.0.1:8891
+webrtcEncryption: false
+webrtcAllowOrigins: ["*"]
+webrtcLocalUDPAddress: :8191
+webrtcLocalTCPAddress: :8191
+webrtcAdditionalHosts: [127.0.0.1]
+pathDefaults:
+  source: publisher
+paths:
+  camera:
+    source: publisher

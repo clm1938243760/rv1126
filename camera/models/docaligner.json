@@ -1,0 +1,30 @@
+{
+  "name": "docaligner",
+  "source_sha256": "32d186080ce16442674d4c0eaaaaac878eea289b56a8d1284f05fff1ff42e220",
+  "input_shape": [
+    1,
+    3,
+    256,
+    256
+  ],
+  "config": {
+    "target_platform": "rv1126b",
+    "mean_values": [
+      [
+        0,
+        0,
+        0
+      ]
+    ],
+    "std_values": [
+      [
+        255,
+        255,
+        255
+      ]
+    ]
+  },
+  "output": "docaligner-rv1126b-fp16.rknn",
+  "sha256": "11124b5688bc0351e8ceabb41a2af10a3531297d6d86b598ff5471c21c26ce08",
+  "bytes": 5927695
+}
