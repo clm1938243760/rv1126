@@ -149,6 +149,32 @@ class CompanyUpdateConfig:
 
 
 @dataclass
+class TerminalRegisterConfig:
+    endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
+    name: str = ""
+    client_version: str = "0.81.1"
+    hospital_area_code: str = ""
+    dept_code: str = ""
+    ip: str = ""
+    license_no: str = ""
+    mac_id: str = ""
+    device_code: str = ""
+    device_name: str = ""
+    device_company: str = ""
+    model: str = ""
+    asset_code: str = ""
+    exam_item_code: str = ""
+    collect_mode: int = 1
+    dicom: str = ""
+    local_listen: str = ""
+    remark: str = ""
+    terminal_code: str = ""
+    terminal_device_id: str = ""
+    last_hospital_code: str = ""
+    last_registered_at: str = ""
+
+
+@dataclass
 class CleanupConfig:
     enabled: bool = True
     interval_hours: int = 24
@@ -238,6 +264,7 @@ class AppConfig:
     device: DeviceConfig = field(default_factory=DeviceConfig)
     upload: UploadConfig = field(default_factory=UploadConfig)
     company_update: CompanyUpdateConfig = field(default_factory=CompanyUpdateConfig)
+    terminal_register: TerminalRegisterConfig = field(default_factory=TerminalRegisterConfig)
     cleanup: CleanupConfig = field(default_factory=CleanupConfig)
     msc: MscConfig = field(default_factory=MscConfig)
     printer: PrinterConfig = field(default_factory=PrinterConfig)
@@ -287,6 +314,7 @@ def load_config(path: str | Path) -> AppConfig:
         device=_merge_dataclass(DeviceConfig, data.get("device", {})),
         upload=_merge_dataclass(UploadConfig, data.get("upload", {})),
         company_update=_merge_dataclass(CompanyUpdateConfig, data.get("company_update", {})),
+        terminal_register=_merge_dataclass(TerminalRegisterConfig, data.get("terminal_register", {})),
         cleanup=_merge_dataclass(CleanupConfig, data.get("cleanup", {})),
         msc=_merge_dataclass(MscConfig, data.get("msc", {})),
         printer=_merge_dataclass(PrinterConfig, data.get("printer", {})),
@@ -354,6 +382,12 @@ def validate_config(config: AppConfig) -> None:
     ):
         if len(value.strip()) > 128 or any(char in value for char in "\r\n"):
             raise ValueError(f"{name} must not exceed 128 characters or contain line breaks")
+    if config.terminal_register.endpoint.strip():
+        reg_url = urlparse(config.terminal_register.endpoint.strip())
+        if reg_url.scheme not in {"http", "https"} or not reg_url.netloc:
+            raise ValueError("terminal_register.endpoint must be an HTTP or HTTPS URL")
+    if not 0 <= int(config.terminal_register.collect_mode) <= 99:
+        raise ValueError("terminal_register.collect_mode must be between 0 and 99")
     for name, value in (
         ("device.device_code", config.device.device_code),
         ("device.exam_doct", config.device.exam_doct),

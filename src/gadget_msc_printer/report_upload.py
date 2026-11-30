@@ -184,15 +184,35 @@ class ReportJobStore:
             )
             connection.commit()
 
-    def retry(self, job_id: int) -> bool:
+    def retry(self, job_id: int, snapshot: ReportInfoSnapshot | None = None) -> bool:
+        now = time.time()
         with closing(self._connect()) as connection:
-            cursor = connection.execute(
-                """
-                UPDATE report_jobs SET status='pending', attempts=0, next_attempt_at=0,
-                    last_error='', updated_at=? WHERE id=? AND status != 'uploaded'
-                """,
-                (time.time(), job_id),
-            )
+            if snapshot is not None:
+                cursor = connection.execute(
+                    """
+                    UPDATE report_jobs
+                    SET status='pending', attempts=0, next_attempt_at=0,
+                        last_error='', xml_content=?, xml_sha256=?,
+                        device_code=?, exam_doct_code=?, updated_at=?
+                    WHERE id=? AND status != 'uploaded'
+                    """,
+                    (
+                        snapshot.content,
+                        snapshot.sha256,
+                        snapshot.device_code,
+                        snapshot.exam_doct_code,
+                        now,
+                        job_id,
+                    ),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    UPDATE report_jobs SET status='pending', attempts=0, next_attempt_at=0,
+                        last_error='', updated_at=? WHERE id=? AND status != 'uploaded'
+                    """,
+                    (now, job_id),
+                )
             connection.commit()
             return cursor.rowcount > 0
 

@@ -133,6 +133,16 @@
           >
             <el-input v-model="form.endpoint_host" placeholder="192.0.2.139:9061" />
           </el-form-item>
+          <el-form-item
+            label="医院代码（hospitalCode）"
+            prop="hospital_code"
+            :rules="[{ required: true, message: '请输入医院代码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="form.hospital_code" maxlength="128" placeholder="例如：tejian01" />
+          </el-form-item>
+          <el-form-item label="园区/院区编码（hospitalAreaCode）" prop="hospital_area_code">
+            <el-input v-model.trim="form.hospital_area_code" maxlength="128" placeholder="例如：yuanqu002" />
+          </el-form-item>
           <el-form-item label="超时（秒）">
             <el-input-number v-model="form.timeout_seconds" :min="1" :max="300" controls-position="right" />
           </el-form-item>
@@ -160,6 +170,179 @@
         </p>
       </section>
     </el-form>
+
+    <el-form ref="regFormRef" :model="regForm" label-position="top">
+      <section class="surface">
+        <div class="surface-heading">
+          <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <h2>终端与设备绑定注册</h2>
+            <el-tag :type="regForm.terminal_code ? 'success' : 'info'" effect="light">
+              {{
+                regForm.terminal_code
+                  ? `已绑定 · ${regForm.terminal_code}${regForm.last_hospital_code ? ` (${regForm.last_hospital_code})` : ""}`
+                  : "未绑定"
+              }}
+            </el-tag>
+          </div>
+          <div class="page-actions">
+            <el-button @click="fillBoardDefaults">填入本机信息</el-button>
+            <el-button type="primary" :loading="registering" @click="submitRegistration">
+              提交绑定注册
+            </el-button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <el-form-item
+            label="注册接口地址（saveTerminalConfig）"
+            prop="endpoint"
+            :rules="[{ required: true, message: '请输入注册接口 URL', trigger: 'blur' }]"
+          >
+            <el-input
+              v-model.trim="regForm.endpoint"
+              placeholder="http://192.168.112.139:9081/api/client/saveTerminalConfig"
+            />
+          </el-form-item>
+          <el-form-item
+            label="终端名称（name / Header macCode）"
+            prop="name"
+            :rules="[{ required: true, message: '请输入终端名称', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.name" maxlength="128" placeholder="DESKTOP-FL4O4DI" />
+          </el-form-item>
+          <el-form-item label="客户端版本（clientVersion）">
+            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="0.81.1" />
+          </el-form-item>
+
+          <el-form-item
+            label="院区编码（hospitalAreaCode）"
+            prop="hospital_area_code"
+            :rules="[{ required: true, message: '请输入院区编码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.hospital_area_code" maxlength="128" placeholder="yuanqu002" />
+          </el-form-item>
+          <el-form-item
+            label="科室编码（deptCode）"
+            prop="dept_code"
+            :rules="[{ required: true, message: '请输入科室编码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.dept_code" maxlength="128" placeholder="TJ001" />
+          </el-form-item>
+          <el-form-item
+            label="授权码（licenseNo）"
+            prop="license_no"
+            :rules="[{ required: true, message: '请输入授权码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.license_no" maxlength="128" placeholder="32位授权码" />
+          </el-form-item>
+
+          <el-form-item label="终端 IP（ip）">
+            <el-input v-model.trim="regForm.ip" maxlength="64" placeholder="自动识别本机 IP" />
+          </el-form-item>
+          <el-form-item
+            label="网卡 MAC（macId）"
+            prop="mac_id"
+            :rules="[{ required: true, message: '请输入网卡 MAC 地址', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.mac_id" maxlength="64" placeholder="00:50:56:90:BF:20" />
+          </el-form-item>
+          <el-form-item label="采集模式（collectMode）">
+            <el-input-number v-model="regForm.collect_mode" :min="0" :max="99" controls-position="right" />
+          </el-form-item>
+
+          <el-form-item
+            label="设备编码（deviceCode）"
+            prop="device_code"
+            :rules="[{ required: true, message: '请输入设备编码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.device_code" maxlength="128" placeholder="D2026102200002" />
+          </el-form-item>
+          <el-form-item
+            label="设备名称（deviceName）"
+            prop="device_name"
+            :rules="[{ required: true, message: '请输入设备名称', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.device_name" maxlength="128" placeholder="例如：心电图机 / 血流动力学仪" />
+          </el-form-item>
+          <el-form-item
+            label="检查项目编码（examItemCode）"
+            prop="exam_item_code"
+            :rules="[{ required: true, message: '请输入检查项目编码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.exam_item_code" maxlength="128" placeholder="zysc" />
+          </el-form-item>
+
+          <el-form-item label="设备厂商（deviceCompany）">
+            <el-input v-model.trim="regForm.device_company" maxlength="128" placeholder="选填，默认 -" />
+          </el-form-item>
+          <el-form-item label="设备型号（model）">
+            <el-input v-model.trim="regForm.model" maxlength="128" placeholder="选填，默认 -" />
+          </el-form-item>
+          <el-form-item label="资产编号（assetCode）">
+            <el-input v-model.trim="regForm.asset_code" maxlength="128" placeholder="选填" />
+          </el-form-item>
+        </div>
+
+        <div class="form-grid" style="margin-top: 4px;">
+          <el-form-item label="备注（remark）">
+            <el-input v-model.trim="regForm.remark" maxlength="500" placeholder="选填" />
+          </el-form-item>
+          <el-form-item label="注册成功后同步本机配置">
+            <el-switch
+              v-model="regForm.sync_local_config"
+              inline-prompt
+              active-text="同步"
+              inactive-text="仅注册"
+            />
+          </el-form-item>
+        </div>
+
+        <p class="section-note">
+          开启同步后，注册成功会自动把设备编码、院区/科室编码及服务端返回的医院编码写入本机配置，并在医生信息完整时自动刷新 ReportInfo.xml。
+        </p>
+
+        <el-alert
+          v-if="regResult.checked"
+          :type="regResult.ok ? 'success' : 'error'"
+          :closable="false"
+          show-icon
+          style="margin-top: 12px;"
+          :title="regResult.ok ? `绑定注册成功（${regResult.msg || '成功'}）` : `绑定注册失败：${regResult.error}`"
+        >
+          <template #default>
+            <div v-if="regResult.terminal" style="margin-top: 6px; font-size: 13px; line-height: 1.7;">
+              <div>
+                终端编码：<strong>{{ regResult.terminal.code || "-" }}</strong>
+                &nbsp;|&nbsp; 终端 ID：{{ regResult.terminal.id || "-" }}
+                &nbsp;|&nbsp; 医院编码：<strong>{{ regResult.terminal.hospitalCode || "-" }}</strong>
+                &nbsp;|&nbsp; 科室：{{ regResult.terminal.deptName || regResult.terminal.deptCode || "-" }}
+              </div>
+              <div v-if="regResult.synced_fields?.length">
+                已同步本机字段：{{ regResult.synced_fields.join("、") }}
+                <span v-if="regResult.xml_updated">（ReportInfo.xml 已自动更新）</span>
+              </div>
+            </div>
+            <el-table
+              v-if="regResult.devices?.length"
+              :data="regResult.devices"
+              size="small"
+              border
+              style="margin-top: 10px;"
+            >
+              <el-table-column prop="deviceCode" label="设备编码" min-width="150" />
+              <el-table-column prop="deviceName" label="设备名称" min-width="160" />
+              <el-table-column prop="examItemCode" label="项目编码" min-width="100" />
+              <el-table-column prop="examItemName" label="项目名称" min-width="140" />
+              <el-table-column prop="bindStatus" label="绑定状态" width="90" />
+            </el-table>
+            <details v-if="regResult.raw_response" style="margin-top: 8px;">
+              <summary style="cursor: pointer; font-size: 12px;">查看服务端原始返回</summary>
+              <pre style="white-space: pre-wrap; word-break: break-all; font-size: 12px; margin: 6px 0 0;">{{ regResult.raw_response }}</pre>
+            </details>
+          </template>
+        </el-alert>
+      </section>
+    </el-form>
   </div>
 </template>
 
@@ -172,11 +355,53 @@ import { buildUploadEndpoint, endpointToHost } from "@/utils/endpoint";
 import { formatBytes } from "@/utils/format";
 
 const formRef = ref();
+const regFormRef = ref();
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
 const switching = ref(false);
+const registering = ref(false);
 const requestedMode = ref("");
+const boardDefaults = reactive({
+  name: "",
+  ip: "",
+  mac_id: "",
+  client_version: "0.81.1"
+});
+const regForm = reactive({
+  endpoint: "http://192.168.112.139:9081/api/client/saveTerminalConfig",
+  name: "",
+  client_version: "0.81.1",
+  hospital_area_code: "",
+  dept_code: "",
+  ip: "",
+  license_no: "",
+  mac_id: "",
+  device_code: "",
+  device_name: "",
+  device_company: "",
+  model: "",
+  asset_code: "",
+  exam_item_code: "",
+  collect_mode: 1,
+  remark: "",
+  terminal_code: "",
+  terminal_device_id: "",
+  last_hospital_code: "",
+  last_registered_at: "",
+  sync_local_config: true
+});
+const regResult = reactive({
+  checked: false,
+  ok: false,
+  msg: "",
+  error: "",
+  terminal: null,
+  devices: [],
+  synced_fields: [],
+  xml_updated: false,
+  raw_response: ""
+});
 const status = reactive({
   mode: "msc",
   udc_state: "missing",
@@ -194,6 +419,8 @@ const form = reactive({
   upload_enabled: true,
   deduplicate: true,
   endpoint_host: "",
+  hospital_code: "",
+  hospital_area_code: "",
   timeout_seconds: 30,
   retry_interval_seconds: 60,
   max_attempts: 3,
@@ -267,9 +494,10 @@ function validateEndpoint(rule, value, callback) {
 async function loadAll() {
   loading.value = true;
   try {
-    const [statusResponse, configResponse] = await Promise.all([
+    const [statusResponse, configResponse, regResponse] = await Promise.all([
       api.get("/api/status"),
-      api.get("/api/config")
+      api.get("/api/config"),
+      api.get("/api/terminal/register").catch(() => null)
     ]);
     Object.assign(status, statusResponse.data);
     const config = configResponse.data;
@@ -277,10 +505,89 @@ async function loadAll() {
       endpoint_host: endpointToHost(config.endpoint),
       mode: config.mode
     });
+    if (regResponse?.data?.config) {
+      Object.assign(regForm, regResponse.data.config);
+    }
+    if (regResponse?.data?.board_defaults) {
+      Object.assign(boardDefaults, regResponse.data.board_defaults);
+    }
   } catch (error) {
     ElMessage.error(errorMessage(error, "加载配置失败"));
   } finally {
     loading.value = false;
+  }
+}
+
+function fillBoardDefaults() {
+  if (boardDefaults.name) regForm.name = boardDefaults.name;
+  if (boardDefaults.ip) regForm.ip = boardDefaults.ip;
+  if (boardDefaults.mac_id) regForm.mac_id = boardDefaults.mac_id;
+  if (boardDefaults.client_version) regForm.client_version = boardDefaults.client_version;
+  if (!regForm.device_code && form.device_code) regForm.device_code = form.device_code;
+  ElMessage.success("已填入本机主机名、IP 与网卡 MAC");
+}
+
+async function submitRegistration() {
+  const valid = await regFormRef.value?.validate().catch(() => false);
+  if (!valid || registering.value) return;
+  registering.value = true;
+  try {
+    const { data } = await api.post("/api/terminal/register", {
+      endpoint: regForm.endpoint,
+      name: regForm.name,
+      client_version: regForm.client_version,
+      hospital_area_code: regForm.hospital_area_code,
+      dept_code: regForm.dept_code,
+      ip: regForm.ip,
+      license_no: regForm.license_no,
+      mac_id: regForm.mac_id,
+      device_code: regForm.device_code,
+      device_name: regForm.device_name,
+      device_company: regForm.device_company,
+      model: regForm.model,
+      asset_code: regForm.asset_code,
+      exam_item_code: regForm.exam_item_code,
+      collect_mode: regForm.collect_mode,
+      remark: regForm.remark,
+      sync_local_config: regForm.sync_local_config
+    });
+    Object.assign(regResult, {
+      checked: true,
+      ok: true,
+      msg: data.msg || "成功",
+      error: "",
+      terminal: data.terminal || null,
+      devices: Array.isArray(data.devices) ? data.devices : [],
+      synced_fields: Array.isArray(data.synced_fields) ? data.synced_fields : [],
+      xml_updated: Boolean(data.xml_updated),
+      raw_response: data.raw_response || ""
+    });
+    if (data.config) {
+      Object.assign(regForm, data.config);
+    }
+    ElMessage.success(
+      data.xml_updated
+        ? "终端与设备绑定成功，已同步本机配置并刷新 ReportInfo.xml"
+        : "终端与设备绑定注册成功"
+    );
+    await loadAll();
+  } catch (error) {
+    const resp = error?.response?.data || {};
+    const msg = resp.error || errorMessage(error, "绑定注册失败");
+    Object.assign(regResult, {
+      checked: true,
+      ok: false,
+      msg: "",
+      error: msg,
+      terminal: resp.terminal || null,
+      devices: Array.isArray(resp.devices) ? resp.devices : [],
+      synced_fields: [],
+      xml_updated: false,
+      raw_response: resp.raw_response || ""
+    });
+    ElMessage.error(msg);
+  } finally {
+    registering.value = false;
   }
 }
 
@@ -297,6 +604,8 @@ async function saveConfig() {
       upload_enabled: form.upload_enabled,
       deduplicate: form.deduplicate,
       endpoint,
+      hospital_code: form.hospital_code,
+      hospital_area_code: form.hospital_area_code,
       timeout_seconds: form.timeout_seconds,
       retry_interval_seconds: form.retry_interval_seconds,
       max_attempts: form.max_attempts,

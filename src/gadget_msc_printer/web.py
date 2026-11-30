@@ -43,6 +43,12 @@ from .prn_analyzer import C_GROUP_CAPABILITIES, analyze_recent_prn
 from .print_boundary import BOUNDARY_GRACE_NS, SUPPORTED_BOUNDARY_PROTOCOLS
 from .report_info import ReportInfoManager
 from .report_upload import ReportUploadWorker
+from .terminal_register import (
+    DEFAULT_DICOM_JSON,
+    DEFAULT_LOCAL_LISTEN_JSON,
+    detect_board_identity,
+    submit_terminal_registration,
+)
 from .updater_client import UpdaterClient, UpdaterClientError
 from .wifi_manager import WifiError, WifiManager
 
@@ -108,6 +114,8 @@ class ConfigWebApp:
                 web.get("/api/status", self.status),
                 web.get("/api/config", self.get_config),
                 web.put("/api/config", self.put_config),
+                web.get("/api/terminal/register", self.get_terminal_register),
+                web.post("/api/terminal/register", self.post_terminal_register),
                 web.get("/api/printer/config", self.get_printer_config),
                 web.put("/api/printer/config", self.put_printer_config),
                 web.get("/api/printer/analysis", self.printer_analysis),
@@ -324,6 +332,9 @@ class ConfigWebApp:
                 "upload_enabled": config.upload.enabled,
                 "deduplicate": config.upload.deduplicate and config.msc.deduplicate,
                 "endpoint": config.upload.endpoint,
+                "hospital_code": config.upload.hospital_code,
+                "hospital_area_code": config.company_update.hospital_area_code
+                or config.terminal_register.hospital_area_code,
                 "timeout_seconds": config.upload.timeout_seconds,
                 "retry_interval_seconds": config.upload.retry_interval_seconds,
                 "max_attempts": config.upload.max_attempts,
@@ -352,6 +363,13 @@ class ConfigWebApp:
             config.upload.deduplicate = deduplicate
             config.msc.deduplicate = deduplicate
         config.upload.endpoint = str(payload.get("endpoint", config.upload.endpoint)).strip()
+        config.upload.hospital_code = str(
+            payload.get("hospital_code", config.upload.hospital_code)
+        ).strip()
+        if "hospital_area_code" in payload:
+            area_code = str(payload.get("hospital_area_code", "")).strip()
+            config.company_update.hospital_area_code = area_code
+            config.terminal_register.hospital_area_code = area_code
         config.upload.timeout_seconds = int(payload.get("timeout_seconds", config.upload.timeout_seconds))
         config.upload.retry_interval_seconds = int(
             payload.get("retry_interval_seconds", config.upload.retry_interval_seconds)
@@ -414,6 +432,154 @@ class ConfigWebApp:
                 "xml_sha256": snapshot.sha256,
                 "collector_restarted": collector_restarted,
                 "warning": warning,
+            }
+        )
+
+    async def get_terminal_register(self, request: web.Request) -> web.Response:
+        config = load_config(self.config_path)
+        reg = config.terminal_register
+        board = await asyncio.to_thread(detect_board_identity, reg.endpoint)
+        data = asdict(reg)
+        if not data["name"]:
+            data["name"] = board["name"]
+        if not data["mac_id"]:
+            data["mac_id"] = board["mac_id"]
+        if not data["ip"]:
+            data["ip"] = board["ip"]
+        if not data["client_version"]:
+            data["client_version"] = board["client_version"]
+        if not data["device_code"]:
+            data["device_code"] = config.device.device_code
+        if not data["hospital_area_code"]:
+            data["hospital_area_code"] = config.company_update.hospital_area_code
+        if not data["dept_code"]:
+            data["dept_code"] = config.company_update.dept_code
+        return web.json_response(
+            {
+                "ok": True,
+                "config": data,
+                "board_defaults": board,
+                "default_dicom": DEFAULT_DICOM_JSON,
+                "default_local_listen": DEFAULT_LOCAL_LISTEN_JSON,
+                "current_hospital_code": config.upload.hospital_code,
+            }
+        )
+
+    async def post_terminal_register(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return web.json_response({"ok": False, "error": "invalid request body"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "request body must be an object"}, status=400)
+
+        config = load_config(self.config_path)
+        reg = config.terminal_register
+        try:
+            reg.endpoint = str(payload.get("endpoint", reg.endpoint)).strip()
+            reg.name = str(payload.get("name", reg.name)).strip()
+            reg.client_version = str(payload.get("client_version", reg.client_version)).strip()
+            reg.hospital_area_code = str(payload.get("hospital_area_code", reg.hospital_area_code)).strip()
+            reg.dept_code = str(payload.get("dept_code", reg.dept_code)).strip()
+            reg.ip = str(payload.get("ip", reg.ip)).strip()
+            reg.license_no = str(payload.get("license_no", reg.license_no)).strip()
+            reg.mac_id = str(payload.get("mac_id", reg.mac_id)).strip().upper()
+            reg.device_code = str(payload.get("device_code", reg.device_code)).strip()
+            reg.device_name = str(payload.get("device_name", reg.device_name)).strip()
+            reg.device_company = str(payload.get("device_company", reg.device_company)).strip()
+            reg.model = str(payload.get("model", reg.model)).strip()
+            reg.asset_code = str(payload.get("asset_code", reg.asset_code)).strip()
+            reg.exam_item_code = str(payload.get("exam_item_code", reg.exam_item_code)).strip()
+            reg.collect_mode = int(payload.get("collect_mode", reg.collect_mode))
+            reg.dicom = str(payload.get("dicom", reg.dicom)).strip()
+            reg.local_listen = str(payload.get("local_listen", reg.local_listen)).strip()
+            reg.remark = str(payload.get("remark", reg.remark)).strip()
+            validate_config(config)
+        except (TypeError, ValueError) as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        try:
+            result = await asyncio.to_thread(
+                submit_terminal_registration,
+                reg,
+                timeout=config.upload.timeout_seconds,
+                user_agent=config.upload.user_agent,
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        if not result.get("ok"):
+            return web.json_response(result, status=400)
+
+        terminal = result.get("terminal") or {}
+        devices = result.get("devices") or []
+        returned_hospital_code = str(terminal.get("hospitalCode") or "").strip()
+        if not returned_hospital_code and devices and isinstance(devices[0], dict):
+            returned_hospital_code = str(devices[0].get("hospitalCode") or "").strip()
+        reg.terminal_code = str(terminal.get("code") or reg.terminal_code).strip()
+        reg.terminal_device_id = str(terminal.get("id") or reg.terminal_device_id).strip()
+        if returned_hospital_code:
+            reg.last_hospital_code = returned_hospital_code
+        reg.last_registered_at = str(result.get("registered_at") or "")
+
+        sync_local = bool(payload.get("sync_local_config", True))
+        synced_fields: list[str] = []
+        xml_updated = False
+        if sync_local:
+            if reg.device_code:
+                config.device.device_code = reg.device_code
+                synced_fields.append("device_code")
+            if reg.hospital_area_code:
+                config.company_update.hospital_area_code = reg.hospital_area_code
+                synced_fields.append("hospital_area_code")
+            if reg.dept_code:
+                config.company_update.dept_code = reg.dept_code
+                synced_fields.append("dept_code")
+            if returned_hospital_code:
+                config.upload.hospital_code = returned_hospital_code
+                synced_fields.append("hospital_code")
+
+        try:
+            validate_config(config)
+            await asyncio.to_thread(save_config, self.config_path, config)
+            if (
+                sync_local
+                and config.device.device_code.strip()
+                and config.device.exam_doct.strip()
+                and config.device.exam_doct_code.strip()
+            ):
+                manager = ReportInfoManager(config.device)
+                await asyncio.to_thread(
+                    manager.write,
+                    config.device.device_code,
+                    config.device.exam_doct,
+                    config.device.exam_doct_code,
+                )
+                self.report_info = manager
+                self.uploader.report_info = manager
+                xml_updated = True
+        except (ValueError, OSError) as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": f"远端注册成功，但本机配置保存失败: {exc}",
+                    "terminal": terminal,
+                    "devices": devices,
+                    "raw_response": result.get("raw_response", ""),
+                },
+                status=500,
+            )
+
+        self.config = config
+        self.uploader.update_config(config.upload)
+        if xml_updated:
+            self.uploader.wake()
+        return web.json_response(
+            {
+                **result,
+                "config": asdict(reg),
+                "synced_fields": synced_fields,
+                "xml_updated": xml_updated,
             }
         )
 
@@ -1331,7 +1497,15 @@ class ConfigWebApp:
 
     async def retry_report(self, request: web.Request) -> web.Response:
         job_id = int(request.match_info["job_id"])
-        changed = await asyncio.to_thread(self.uploader.store.retry, job_id)
+        config = load_config(self.config_path)
+        self.report_info.config = config.device
+        self.uploader.update_config(config.upload)
+        snapshot = None
+        try:
+            snapshot = await asyncio.to_thread(self.report_info.snapshot)
+        except ValueError:
+            snapshot = None
+        changed = await asyncio.to_thread(self.uploader.store.retry, job_id, snapshot)
         if changed:
             self.uploader.wake()
         return web.json_response({"ok": changed})
