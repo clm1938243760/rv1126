@@ -215,6 +215,13 @@
           </el-form-item>
 
           <el-form-item
+            label="医院编码（Header hospitalCode）"
+            prop="hospital_code"
+            :rules="[{ required: true, message: '请输入医院编码', trigger: 'blur' }]"
+          >
+            <el-input v-model.trim="regForm.hospital_code" maxlength="128" placeholder="例如：tejian01" />
+          </el-form-item>
+          <el-form-item
             label="院区编码（hospitalAreaCode）"
             prop="hospital_area_code"
             :rules="[{ required: true, message: '请输入院区编码', trigger: 'blur' }]"
@@ -372,6 +379,7 @@ const regForm = reactive({
   endpoint: "http://192.168.112.139:9081/api/client/saveTerminalConfig",
   name: "",
   client_version: "0.81.1",
+  hospital_code: "",
   hospital_area_code: "",
   dept_code: "",
   ip: "",
@@ -524,6 +532,8 @@ function fillBoardDefaults() {
   if (boardDefaults.mac_id) regForm.mac_id = boardDefaults.mac_id;
   if (boardDefaults.client_version) regForm.client_version = boardDefaults.client_version;
   if (!regForm.device_code && form.device_code) regForm.device_code = form.device_code;
+  if (!regForm.hospital_code && form.hospital_code) regForm.hospital_code = form.hospital_code;
+  if (!regForm.hospital_area_code && form.hospital_area_code) regForm.hospital_area_code = form.hospital_area_code;
   ElMessage.success("已填入本机主机名、IP 与网卡 MAC");
 }
 
@@ -536,6 +546,7 @@ async function submitRegistration() {
       endpoint: regForm.endpoint,
       name: regForm.name,
       client_version: regForm.client_version,
+      hospital_code: regForm.hospital_code,
       hospital_area_code: regForm.hospital_area_code,
       dept_code: regForm.dept_code,
       ip: regForm.ip,

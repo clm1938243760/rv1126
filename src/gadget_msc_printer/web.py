@@ -450,6 +450,8 @@ class ConfigWebApp:
             data["client_version"] = board["client_version"]
         if not data["device_code"]:
             data["device_code"] = config.device.device_code
+        if not data["hospital_code"]:
+            data["hospital_code"] = config.upload.hospital_code
         if not data["hospital_area_code"]:
             data["hospital_area_code"] = config.company_update.hospital_area_code
         if not data["dept_code"]:
@@ -479,6 +481,10 @@ class ConfigWebApp:
             reg.endpoint = str(payload.get("endpoint", reg.endpoint)).strip()
             reg.name = str(payload.get("name", reg.name)).strip()
             reg.client_version = str(payload.get("client_version", reg.client_version)).strip()
+            reg.hospital_code = (
+                str(payload.get("hospital_code", reg.hospital_code or config.upload.hospital_code)).strip()
+                or config.upload.hospital_code
+            )
             reg.hospital_area_code = str(payload.get("hospital_area_code", reg.hospital_area_code)).strip()
             reg.dept_code = str(payload.get("dept_code", reg.dept_code)).strip()
             reg.ip = str(payload.get("ip", reg.ip)).strip()

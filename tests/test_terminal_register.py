@@ -115,6 +115,7 @@ class TerminalRegisterUnitTests(unittest.TestCase):
     def test_submit_registration_parses_success_response(self) -> None:
         cfg = TerminalRegisterConfig(
             name="DESKTOP-FL4O4DI",
+            hospital_code="tejian01",
             hospital_area_code="yuanqu002",
             dept_code="TJ001",
             license_no="2D417A6D149BD2289901D49A205ED7C9",
@@ -128,6 +129,7 @@ class TerminalRegisterUnitTests(unittest.TestCase):
         def fake_opener(request, timeout=20):
             captured["url"] = request.full_url
             captured["macCode"] = request.get_header("Maccode")
+            captured["hospitalCode"] = request.get_header("Hospitalcode")
             captured["body"] = json.loads(request.data.decode("utf-8"))
             captured["timeout"] = timeout
             return _FakeHttpResponse(200, SAMPLE_SUCCESS_RESPONSE)
@@ -136,6 +138,7 @@ class TerminalRegisterUnitTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(captured["url"], "http://192.168.112.139:9081/api/client/saveTerminalConfig")
         self.assertEqual(captured["macCode"], "DESKTOP-FL4O4DI")
+        self.assertEqual(captured["hospitalCode"], "tejian01")
         self.assertEqual(result["terminal"]["code"], "T2026102200005")
         self.assertEqual(len(result["devices"]), 1)
 

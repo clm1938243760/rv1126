@@ -153,6 +153,7 @@ class TerminalRegisterConfig:
     endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
     name: str = ""
     client_version: str = "0.81.1"
+    hospital_code: str = ""
     hospital_area_code: str = ""
     dept_code: str = ""
     ip: str = ""

@@ -164,6 +164,14 @@ def build_save_terminal_payload(config: TerminalRegisterConfig) -> tuple[dict[st
         "Content-Type": "application/json",
         "macCode": header_mac_code,
     }
+    hospital_code = str(config.hospital_code or "").strip()
+    if hospital_code:
+        try:
+            hospital_code.encode("ascii")
+            header_hospital_code = hospital_code
+        except UnicodeEncodeError:
+            header_hospital_code = quote(hospital_code, safe="-_.~")
+        headers["hospitalCode"] = header_hospital_code
     return headers, body
 
 
