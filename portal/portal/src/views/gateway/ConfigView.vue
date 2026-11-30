@@ -257,12 +257,12 @@
             <el-input-number v-model="regForm.collect_mode" :min="0" :max="99" controls-position="right" />
           </el-form-item>
 
-          <el-form-item
-            label="设备编码（deviceCode）"
-            prop="device_code"
-            :rules="[{ required: true, message: '请输入设备编码', trigger: 'blur' }]"
-          >
-            <el-input v-model.trim="regForm.device_code" maxlength="128" placeholder="D2026102200002" />
+          <el-form-item label="设备编码（服务端自动返回）">
+            <el-input
+              v-model="regForm.device_code"
+              readonly
+              placeholder="无需填写，注册成功后由服务端自动返回并同步"
+            />
           </el-form-item>
           <el-form-item
             label="设备名称（deviceName）"
@@ -531,7 +531,6 @@ function fillBoardDefaults() {
   if (boardDefaults.ip) regForm.ip = boardDefaults.ip;
   if (boardDefaults.mac_id) regForm.mac_id = boardDefaults.mac_id;
   if (boardDefaults.client_version) regForm.client_version = boardDefaults.client_version;
-  if (!regForm.device_code && form.device_code) regForm.device_code = form.device_code;
   if (!regForm.hospital_code && form.hospital_code) regForm.hospital_code = form.hospital_code;
   if (!regForm.hospital_area_code && form.hospital_area_code) regForm.hospital_area_code = form.hospital_area_code;
   ElMessage.success("已填入本机主机名、IP 与网卡 MAC");
@@ -552,7 +551,7 @@ async function submitRegistration() {
       ip: regForm.ip,
       license_no: regForm.license_no,
       mac_id: regForm.mac_id,
-      device_code: regForm.device_code,
+      device_code: "",
       device_name: regForm.device_name,
       device_company: regForm.device_company,
       model: regForm.model,
@@ -576,10 +575,11 @@ async function submitRegistration() {
     if (data.config) {
       Object.assign(regForm, data.config);
     }
+    const codeHint = data.returned_device_code ? `（设备编码：${data.returned_device_code}）` : "";
     ElMessage.success(
       data.xml_updated
-        ? "终端与设备绑定成功，已同步本机配置并刷新 ReportInfo.xml"
-        : "终端与设备绑定注册成功"
+        ? `终端与设备绑定成功${codeHint}，已回填并刷新 ReportInfo.xml`
+        : `终端与设备绑定注册成功${codeHint}`
     );
     await loadAll();
   } catch (error) {

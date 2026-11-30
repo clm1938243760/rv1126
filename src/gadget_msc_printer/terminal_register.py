@@ -117,7 +117,6 @@ def build_save_terminal_payload(config: TerminalRegisterConfig) -> tuple[dict[st
         ("科室编码 (deptCode)", config.dept_code),
         ("授权码 (licenseNo)", config.license_no),
         ("网卡 MAC (macId)", config.mac_id),
-        ("设备编码 (deviceCode)", config.device_code),
         ("设备名称 (deviceName)", config.device_name),
         ("检查项目编码 (examItemCode)", config.exam_item_code),
     )
@@ -135,7 +134,7 @@ def build_save_terminal_payload(config: TerminalRegisterConfig) -> tuple[dict[st
     device_entry = {
         "assetCode": str(config.asset_code or "").strip(),
         "collectMode": int(config.collect_mode),
-        "deviceCode": config.device_code.strip(),
+        "deviceCode": str(config.device_code or "").strip(),
         "deviceCompany": str(config.device_company or "").strip() or "-",
         "deviceName": config.device_name.strip(),
         "model": str(config.model or "").strip() or "-",
@@ -173,6 +172,49 @@ def build_save_terminal_payload(config: TerminalRegisterConfig) -> tuple[dict[st
             header_hospital_code = quote(hospital_code, safe="-_.~")
         headers["hospitalCode"] = header_hospital_code
     return headers, body
+
+
+def extract_registered_device_code(
+    devices: Any,
+    *,
+    requested_device_code: str = "",
+    device_name: str = "",
+    exam_item_code: str = "",
+) -> str:
+    if not isinstance(devices, list):
+        return ""
+    entries = [
+        item
+        for item in devices
+        if isinstance(item, dict) and str(item.get("deviceCode") or "").strip()
+    ]
+    if not entries:
+        return ""
+
+    req_code = str(requested_device_code or "").strip()
+    req_name = str(device_name or "").strip()
+    req_item = str(exam_item_code or "").strip()
+
+    if req_code:
+        for item in reversed(entries):
+            if str(item.get("deviceCode") or "").strip() == req_code:
+                return req_code
+    if req_name and req_item:
+        for item in reversed(entries):
+            if (
+                str(item.get("deviceName") or "").strip() == req_name
+                and str(item.get("examItemCode") or "").strip() == req_item
+            ):
+                return str(item.get("deviceCode") or "").strip()
+    if req_name:
+        for item in reversed(entries):
+            if str(item.get("deviceName") or "").strip() == req_name:
+                return str(item.get("deviceCode") or "").strip()
+    if req_item:
+        for item in reversed(entries):
+            if str(item.get("examItemCode") or "").strip() == req_item:
+                return str(item.get("deviceCode") or "").strip()
+    return str(entries[-1].get("deviceCode") or "").strip()
 
 
 def submit_terminal_registration(

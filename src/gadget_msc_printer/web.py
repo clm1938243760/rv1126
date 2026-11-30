@@ -47,6 +47,7 @@ from .terminal_register import (
     DEFAULT_DICOM_JSON,
     DEFAULT_LOCAL_LISTEN_JSON,
     detect_board_identity,
+    extract_registered_device_code,
     submit_terminal_registration,
 )
 from .updater_client import UpdaterClient, UpdaterClientError
@@ -448,8 +449,6 @@ class ConfigWebApp:
             data["ip"] = board["ip"]
         if not data["client_version"]:
             data["client_version"] = board["client_version"]
-        if not data["device_code"]:
-            data["device_code"] = config.device.device_code
         if not data["hospital_code"]:
             data["hospital_code"] = config.upload.hospital_code
         if not data["hospital_area_code"]:
@@ -490,7 +489,7 @@ class ConfigWebApp:
             reg.ip = str(payload.get("ip", reg.ip)).strip()
             reg.license_no = str(payload.get("license_no", reg.license_no)).strip()
             reg.mac_id = str(payload.get("mac_id", reg.mac_id)).strip().upper()
-            reg.device_code = str(payload.get("device_code", reg.device_code)).strip()
+            reg.device_code = str(payload.get("device_code", "")).strip()
             reg.device_name = str(payload.get("device_name", reg.device_name)).strip()
             reg.device_company = str(payload.get("device_company", reg.device_company)).strip()
             reg.model = str(payload.get("model", reg.model)).strip()
@@ -519,6 +518,15 @@ class ConfigWebApp:
 
         terminal = result.get("terminal") or {}
         devices = result.get("devices") or []
+        returned_device_code = extract_registered_device_code(
+            devices,
+            requested_device_code=reg.device_code,
+            device_name=reg.device_name,
+            exam_item_code=reg.exam_item_code,
+        )
+        resolved_device_code = returned_device_code or reg.device_code
+        if resolved_device_code:
+            reg.device_code = resolved_device_code
         returned_hospital_code = str(terminal.get("hospitalCode") or "").strip()
         if not returned_hospital_code and devices and isinstance(devices[0], dict):
             returned_hospital_code = str(devices[0].get("hospitalCode") or "").strip()
@@ -532,8 +540,8 @@ class ConfigWebApp:
         synced_fields: list[str] = []
         xml_updated = False
         if sync_local:
-            if reg.device_code:
-                config.device.device_code = reg.device_code
+            if resolved_device_code:
+                config.device.device_code = resolved_device_code
                 synced_fields.append("device_code")
             if reg.hospital_area_code:
                 config.company_update.hospital_area_code = reg.hospital_area_code
@@ -584,6 +592,7 @@ class ConfigWebApp:
             {
                 **result,
                 "config": asdict(reg),
+                "returned_device_code": returned_device_code,
                 "synced_fields": synced_fields,
                 "xml_updated": xml_updated,
             }

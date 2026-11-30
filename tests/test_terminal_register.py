@@ -19,6 +19,7 @@ from gadget_msc_printer.terminal_register import (
     DEFAULT_DICOM_JSON,
     DEFAULT_LOCAL_LISTEN_JSON,
     build_save_terminal_payload,
+    extract_registered_device_code,
     submit_terminal_registration,
 )
 from gadget_msc_printer.web import ConfigWebApp
@@ -158,6 +159,32 @@ class TerminalRegisterUnitTests(unittest.TestCase):
         self.assertEqual(body["name"], "体检终端01")
         self.assertIn("%", headers["macCode"])
 
+    def test_empty_device_code_allowed_and_extracted_from_server_response(self) -> None:
+        cfg = TerminalRegisterConfig(
+            name="noble-frgtdt",
+            hospital_code="tejian01",
+            hospital_area_code="yuanqu002",
+            dept_code="TJ001",
+            license_no="74928163058419273640581927463508",
+            mac_id="12:F7:35:2B:FC:53",
+            device_code="",
+            device_name="报告001",
+            exam_item_code="rtcf",
+        )
+        headers, body = build_save_terminal_payload(cfg)
+        self.assertEqual(headers["hospitalCode"], "tejian01")
+        self.assertEqual(body["devices"][0]["deviceCode"], "")
+        picked = extract_registered_device_code(
+            [
+                {"deviceCode": "D2026113000001", "deviceName": "其他设备", "examItemCode": "zysc"},
+                {"deviceCode": "D2026113000003", "deviceName": "报告001", "examItemCode": "rtcf"},
+            ],
+            requested_device_code="",
+            device_name="报告001",
+            exam_item_code="rtcf",
+        )
+        self.assertEqual(picked, "D2026113000003")
+
 
 class TerminalRegisterWebTests(AioHTTPTestCase):
     async def get_application(self):
@@ -218,7 +245,7 @@ class TerminalRegisterWebTests(AioHTTPTestCase):
         self.assertEqual(get_resp.status, 200)
         get_data = await get_resp.json()
         self.assertTrue(get_data["ok"])
-        self.assertEqual(get_data["config"]["device_code"], "OLD-DEV")
+        self.assertEqual(get_data["config"]["device_code"], "")
 
         with patch(
             "gadget_msc_printer.web.submit_terminal_registration",
@@ -239,12 +266,13 @@ class TerminalRegisterWebTests(AioHTTPTestCase):
                 json={
                     "endpoint": "http://192.168.112.139:9081/api/client/saveTerminalConfig",
                     "name": "DESKTOP-FL4O4DI",
+                    "hospital_code": "tejian01",
                     "hospital_area_code": "yuanqu002",
                     "dept_code": "TJ001",
                     "ip": "192.168.112.85",
                     "license_no": "2D417A6D149BD2289901D49A205ED7C9",
                     "mac_id": "00:50:56:90:BF:20",
-                    "device_code": "D2026102200002",
+                    "device_code": "",
                     "device_name": "OCR卡顿问题测试2026.10.22",
                     "exam_item_code": "zysc",
                     "collect_mode": 1,
@@ -256,10 +284,13 @@ class TerminalRegisterWebTests(AioHTTPTestCase):
 
         self.assertTrue(post_data["ok"])
         self.assertTrue(post_data["xml_updated"])
+        self.assertEqual(post_data["returned_device_code"], "D2026102200002")
+        self.assertEqual(post_data["config"]["device_code"], "D2026102200002")
         self.assertEqual(post_data["config"]["terminal_code"], "T2026102200005")
 
         saved = load_config(self.config_path)
         self.assertEqual(saved.device.device_code, "D2026102200002")
+        self.assertEqual(saved.terminal_register.device_code, "D2026102200002")
         self.assertEqual(saved.upload.hospital_code, "tejian01")
         self.assertEqual(saved.company_update.hospital_area_code, "yuanqu002")
         self.assertEqual(saved.company_update.dept_code, "TJ001")
