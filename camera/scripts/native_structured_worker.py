@@ -170,6 +170,47 @@ def _public_fields(evidence: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return fields
 
 
+COMPOUND_SURNAMES = (
+    "欧阳", "司马", "上官", "诸葛", "东方", "皇甫", "尉迟", "公孙",
+    "慕容", "夏侯", "长孙", "宇文", "司徒", "司空", "南宫", "百里",
+    "独孤", "令狐", "轩辕", "端木", "钟离", "太史", "申屠", "公冶",
+    "澹台", "宗政", "濮阳", "淳于", "单于", "公羊", "仲孙", "闾丘",
+    "鲜于", "呼延", "拓跋", "段干", "东郭", "南门", "西门", "北郭",
+    "赫连", "第五", "司寇", "巫马", "公西", "漆雕", "乐正", "壤驷",
+    "公良", "夹谷", "宰父", "谷梁", "晋楚", "闫法", "汝鄢", "涂钦",
+    "闻人", "夏候", "微生", "羊舌", "梁丘", "左丘", "东门", "商牟",
+    "佘佴", "伯赏", "墨哈", "谯笪", "年爱", "阳佟", "言福", "万俟",
+)
+
+
+def split_person_name(raw_name: str) -> tuple[str, str]:
+    text = str(raw_name or "").strip()
+    if not text:
+        return "", ""
+    parts = text.split()
+    if len(parts) >= 2:
+        return parts[0], " ".join(parts[1:])
+    surname_len = 2 if len(text) >= 3 and text.startswith(COMPOUND_SURNAMES) else 1
+    return text[:surname_len], text[surname_len:]
+
+
+def _derive_field_value(value: str, operation: str) -> str:
+    if operation == "surname":
+        return split_person_name(value)[0]
+    if operation == "given_name":
+        return split_person_name(value)[1]
+    if operation in ("year", "month", "day"):
+        import re
+        parts = re.fullmatch(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*", value)
+        result = parts.group({"year": 1, "month": 2, "day": 3}[operation]) if parts else ""
+        return result.zfill(2) if result and operation != "year" else result
+    if operation == "uppercase":
+        return value.upper()
+    if operation == "lowercase":
+        return value.lower()
+    return value
+
+
 def process_once(
     input_path: Path,
     schema_path: Path,
@@ -224,17 +265,7 @@ def process_once(
         if not source:
             if item.get("required", False): resolved["missing_fields"].append(item["field_key"])
             continue
-        value = str(source["value"])
-        operation = item["operation"]
-        if operation == "surname": value = value[:1]
-        elif operation == "given_name": value = value[1:]
-        elif operation in ("year", "month", "day"):
-            import re
-            parts = re.fullmatch(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*", value)
-            value = parts.group({"year": 1, "month": 2, "day": 3}[operation]) if parts else ""
-            if value and operation != "year": value = value.zfill(2)
-        elif operation == "uppercase": value = value.upper()
-        elif operation == "lowercase": value = value.lower()
+        value = _derive_field_value(str(source["value"]), item["operation"])
         if value:
             resolved["evidence"][item["field_key"]] = {**source, "value": value, "relation": "derived_from_" + item["source"]}
         elif item.get("required", False): resolved["missing_fields"].append(item["field_key"])

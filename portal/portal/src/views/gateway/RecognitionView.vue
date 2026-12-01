@@ -68,7 +68,7 @@
             <el-table-column width="80"><template #default="{ $index }"><el-button link type="danger" :disabled="busy" @click="profile.fields.splice($index, 1)">删除</el-button></template></el-table-column>
           </el-table>
         </section>
-        <section class="surface"><div class="section-title"><h2>派生字段</h2><el-button :disabled="busy" @click="addDerived">新增派生字段</el-button></div>
+        <section class="surface"><div class="section-title"><h2>派生字段</h2><div style="display:flex;gap:8px;flex-wrap:wrap;"><el-button :disabled="busy" @click="ensureNameSplitDerived">恢复姓/名拆分</el-button><el-button :disabled="busy" @click="addDerived">新增派生字段</el-button></div></div>
           <el-table :data="profile.derived_fields" empty-text="未配置派生字段">
             <el-table-column label="启用" width="70"><template #default="{ row }"><el-switch v-model="row.enabled" :disabled="busy" /></template></el-table-column>
             <el-table-column label="字段标识"><template #default="{ row }"><el-input v-model="row.field_key" :disabled="busy" /></template></el-table-column>
@@ -111,7 +111,7 @@
         </section>
       </el-tab-pane>
       <el-tab-pane label="识别历史" name="history"><section class="surface"><div class="section-title"><h2>识别历史</h2><el-button @click="loadHistory">刷新</el-button></div>
-        <el-table :data="history"><el-table-column label="时间" width="180"><template #default="{ row }">{{ new Date(row.created * 1000).toLocaleString() }}</template></el-table-column><el-table-column prop="profile" label="配置" /><el-table-column prop="state" label="状态" /><el-table-column label="字段值"><template #default="{ row }"><div v-for="(item, key) in row.fields" :key="key">{{ key }}：{{ item.value }}</div></template></el-table-column><el-table-column prop="error" label="错误" /><el-table-column label="耗时（毫秒）"><template #default="{ row }">{{ row.timings.total_ms || row.timings.entry_ms || '—' }}</template></el-table-column></el-table>
+        <el-table :data="history"><el-table-column label="时间" width="180"><template #default="{ row }">{{ new Date(row.created * 1000).toLocaleString() }}</template></el-table-column><el-table-column prop="profile" label="配置" /><el-table-column prop="state" label="状态" /><el-table-column label="字段值"><template #default="{ row }"><div v-for="(item, key) in row.fields" :key="key">{{ fieldLabelMap[key] || key }}：{{ item.value }}</div></template></el-table-column><el-table-column prop="error" label="错误" /><el-table-column label="耗时（毫秒）"><template #default="{ row }">{{ row.timings.total_ms || row.timings.entry_ms || '—' }}</template></el-table-column></el-table>
         <div class="history-pages"><el-button :disabled="historyOffset === 0" @click="historyOffset = Math.max(0, historyOffset - 50); loadHistory()">上一页</el-button><el-button :disabled="history.length < 50" @click="historyOffset += 50; loadHistory()">下一页</el-button></div>
       </section></el-tab-pane>
     </el-tabs>
@@ -142,7 +142,14 @@ const busy = computed(() => ['recognizing','waiting_entry','entering'].includes(
 const profile = computed(() => draft.value?.profiles.find(p => p.id === draft.value.active_profile));
 const allFields = computed(() => [...(profile.value?.fields || []), ...(profile.value?.derived_fields || [])].filter(f => f.enabled !== false));
 const reasonText = computed(() => reasons[status.value.reason] || status.value.reason || '');
-const resultRows = computed(() => Object.entries(status.value.fields || {}).map(([key,item]) => ({name:profile.value?.fields.find(f => f.field_key === key)?.label || key,value:item.value,score:Math.round((item.probability || 0)*100)+'%'})));
+const fieldLabelMap = computed(() => {
+  const map = { ...(status.value.field_labels || {}) };
+  for (const item of [...(profile.value?.fields || []), ...(profile.value?.derived_fields || [])]) {
+    if (item?.field_key) map[item.field_key] = item.label || item.field_key;
+  }
+  return map;
+});
+const resultRows = computed(() => Object.entries(status.value.fields || {}).map(([key,item]) => ({name:fieldLabelMap.value[key] || key,value:item.value,score:Math.round((item.probability || 0)*100)+'%'})));
 async function load(){loading.value=true;try{const [c,s]=await Promise.all([api.get('/api/recognition/config'),api.get('/api/recognition/status')]);draft.value=c.data.config;status.value=s.data;draft.value.profiles.forEach(p=>p.fields.forEach(f=>{f.roi ||= [0,0,1,1];f.regex ||= '';f.max_distance ??= .25;f.min_length ??= 0;f.max_length ??= 4096;}));await loadHistory();}catch(e){ElMessage.error(errorMessage(e));}finally{loading.value=false;}}
 async function save(){saving.value=true;try{const r=await api.put('/api/recognition/config',draft.value);draft.value=r.data.config;ElMessage.success('配置已保存');}catch(e){ElMessage.error(errorMessage(e));}finally{saving.value=false;}}
 async function saveReportSwitch(){try{const r=await api.get('/api/recognition/config');r.data.config.report_enabled=draft.value.report_enabled;await api.put('/api/recognition/config',r.data.config);ElMessage.success('报告上传开关已更新');}catch(e){draft.value.report_enabled=!draft.value.report_enabled;ElMessage.error(errorMessage(e));}}
@@ -152,6 +159,22 @@ function addProfile(){const p=JSON.parse(JSON.stringify(profile.value));p.id='pr
 async function deleteProfile(){try{await ElMessageBox.confirm('删除当前配置？','删除配置',{type:'warning'});draft.value.profiles=draft.value.profiles.filter(p=>p.id!==profile.value.id);draft.value.active_profile=draft.value.profiles[0].id;}catch{}}
 function addField(){profile.value.fields.push({field_key:'field_'+Date.now(),label:'新字段',label_aliases:[],enabled:true,required:false,position:'right_then_below',char_type:'any',fixed_length:0,min_ocr_score:.65,max_distance:.25,min_length:0,max_length:4096,regex:'',roi:[0,0,1,1]});}
 function addDerived(){profile.value.derived_fields.push({field_key:'derived_'+Date.now(),label:'派生字段',source:profile.value.fields[0]?.field_key || '',operation:'copy',enabled:true,required:false});}
+function ensureNameSplitDerived(){
+  const nameField = profile.value.fields.find(f => f.field_key === 'patient_name' && f.enabled !== false) || profile.value.fields.find(f => f.enabled !== false);
+  if (!nameField) return;
+  const presets = [
+    { field_key: 'patient_surname', label: '姓', source: nameField.field_key, operation: 'surname', enabled: true, required: false },
+    { field_key: 'patient_given_name', label: '名', source: nameField.field_key, operation: 'given_name', enabled: true, required: false }
+  ];
+  let added = 0;
+  for (const preset of presets) {
+    if (!profile.value.derived_fields.some(item => item.field_key === preset.field_key || (item.source === preset.source && item.operation === preset.operation))) {
+      profile.value.derived_fields.push(preset);
+      added += 1;
+    }
+  }
+  ElMessage.success(added ? '已恢复「姓」「名」两个派生字段，记得点击保存配置' : '「姓」「名」字段已存在');
+}
 function derivedSources(index){return [...profile.value.fields,...profile.value.derived_fields.slice(0,index)].filter(f=>f.enabled!==false);}
 function normalizeAction(a){a.x ||= 0;a.y ||= 0;a.key ||= 'tab';a.modifiers ||= [];a.milliseconds ||= 0;a.field ||= profile.value.fields[0]?.field_key || '';a.equals ||= '';a.action ||= {type:'key',key:'tab'};}
 function moveAction(i,d){const a=profile.value.actions;[a[i],a[i+d]]=[a[i+d],a[i]];}

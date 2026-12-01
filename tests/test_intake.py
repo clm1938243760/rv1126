@@ -44,6 +44,7 @@ class IntakeConfigTests(unittest.TestCase):
         field['field_key'] = 'ward_number'
         field['label'] = '病区'
         field['label_aliases'] = ['病区']
+        config['profiles'][0]['derived_fields'] = []
         config['profiles'].append({**copy.deepcopy(config['profiles'][0]), 'id': 'second', 'name': '第二套'})
         self.assertEqual(validate(config)['profiles'][0]['fields'][0]['field_key'], 'ward_number')
 
@@ -82,6 +83,32 @@ class IntakeConfigTests(unittest.TestCase):
         validate(config)
         config['profiles'][0]['derived_fields'][0]['source'] = 'external_api'
         with self.assertRaises(ValueError): validate(config)
+
+    def test_default_and_legacy_configs_include_fixed_surname_and_given_name_fields(self):
+        cfg = defaults()
+        derived = cfg['profiles'][0]['derived_fields']
+        self.assertEqual([item['field_key'] for item in derived], ['patient_surname', 'patient_given_name'])
+        self.assertEqual([item['label'] for item in derived], ['姓', '名'])
+        self.assertEqual([item['operation'] for item in derived], ['surname', 'given_name'])
+
+        # Legacy recognition.json with empty derived_fields automatically receives fixed surname/given_name
+        legacy = copy.deepcopy(cfg)
+        legacy['profiles'][0]['derived_fields'] = []
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'recognition.json'
+            path.write_text(json.dumps(legacy, ensure_ascii=False), encoding='utf-8')
+            loaded = ConfigStore(path).load()
+        self.assertEqual(
+            [item['field_key'] for item in loaded['profiles'][0]['derived_fields']],
+            ['patient_surname', 'patient_given_name'],
+        )
+
+    def test_worker_splits_standard_compound_and_spaced_names(self):
+        self.assertEqual(worker.split_person_name('周安楠'), ('周', '安楠'))
+        self.assertEqual(worker.split_person_name('张三'), ('张', '三'))
+        self.assertEqual(worker.split_person_name('欧阳明'), ('欧阳', '明'))
+        self.assertEqual(worker.split_person_name('司马相如'), ('司马', '相如'))
+        self.assertEqual(worker.split_person_name('Zhang San'), ('Zhang', 'San'))
 
 
 class IntakeWorkflowTests(unittest.TestCase):

@@ -13,6 +13,44 @@ CONFIG_PATH = Path(os.environ.get('INTAKE_CONFIG', '/etc/gadget-msc-printer/reco
 RUN = Path(os.environ.get('INTAKE_RUN', '/run/rv1126b-gateway'))
 KEY = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,63}$')
 BUSY = {'recognizing', 'waiting_entry', 'entering'}
+DEFAULT_NAME_SPLIT_FIELDS = (
+    {'field_key': 'patient_surname', 'label': '姓', 'source': 'patient_name',
+     'operation': 'surname', 'enabled': True, 'required': False},
+    {'field_key': 'patient_given_name', 'label': '名', 'source': 'patient_name',
+     'operation': 'given_name', 'enabled': True, 'required': False},
+)
+
+
+def ensure_name_split_fields(payload):
+    if not isinstance(payload, dict):
+        return payload
+    for profile in payload.get('profiles', []):
+        if not isinstance(profile, dict):
+            continue
+        fields = profile.get('fields', [])
+        if not any(isinstance(f, dict) and f.get('field_key') == 'patient_name' and f.get('enabled', True) for f in fields):
+            continue
+        derived = profile.setdefault('derived_fields', [])
+        if not isinstance(derived, list):
+            continue
+        existing_keys = {
+            item.get('field_key')
+            for item in [*fields, *derived]
+            if isinstance(item, dict) and item.get('field_key')
+        }
+        existing_ops = {
+            (item.get('source'), item.get('operation'))
+            for item in derived
+            if isinstance(item, dict)
+        }
+        for spec in DEFAULT_NAME_SPLIT_FIELDS:
+            if spec['field_key'] in existing_keys:
+                continue
+            if (spec['source'], spec['operation']) in existing_ops:
+                continue
+            derived.append(copy.deepcopy(spec))
+            existing_keys.add(spec['field_key'])
+    return payload
 
 
 def defaults():
@@ -33,7 +71,9 @@ def defaults():
                 {'field_key': 'patient_id', 'label': '患者 ID', 'label_aliases': ['患者ID', '患者编号', '卡号'],
                  'enabled': True, 'required': True, 'position': 'right_then_below',
                  'char_type': 'alnum', 'fixed_length': 0, 'min_ocr_score': 0.65},
-            ], 'derived_fields': [], 'actions': [],
+            ],
+            'derived_fields': [copy.deepcopy(item) for item in DEFAULT_NAME_SPLIT_FIELDS],
+            'actions': [],
         }],
     }
 
@@ -173,7 +213,7 @@ class ConfigStore:
 
     def load(self):
         if not self.path.exists(): return defaults()
-        return validate(json.loads(self.path.read_text(encoding='utf-8')))
+        return validate(ensure_name_split_fields(json.loads(self.path.read_text(encoding='utf-8'))))
 
     def save(self, payload):
         value = validate(payload)
