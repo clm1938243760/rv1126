@@ -31,6 +31,7 @@ class MscMonitor:
         self.records_file = self.state_dir / "files.jsonl"
         self.present_file = self.state_dir / "present.json"
         self.last_mtime_file = self.state_dir / "last_mtime"
+        self._stat_cache: dict[str, tuple[int, int, str]] = {}
         self._stop = asyncio.Event()
 
     def stop(self) -> None:
@@ -65,7 +66,7 @@ class MscMonitor:
                         LOGGER.exception("msc extract failed; will retry")
                     else:
                         self._write_last_mtime(extracted_mtime or stable)
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.5)
 
     def _image_mtime(self) -> str:
         try:
@@ -85,8 +86,10 @@ class MscMonitor:
     async def _wait_quiet(self, first_mtime: str) -> str:
         last = first_mtime
         quiet_started = time.monotonic()
+        poll_interval = min(0.4, max(0.1, float(self.config.stable_seconds)))
+        quiet_target = min(1.5, max(0.3, float(self.config.quiet_seconds)))
         while not self._stop.is_set():
-            await asyncio.sleep(self.config.stable_seconds)
+            await asyncio.sleep(poll_interval)
             current = self._image_mtime()
             if not current:
                 return ""
@@ -95,7 +98,7 @@ class MscMonitor:
                 last = current
                 quiet_started = time.monotonic()
                 continue
-            if time.monotonic() - quiet_started >= self.config.quiet_seconds:
+            if time.monotonic() - quiet_started >= quiet_target:
                 return current
         return ""
 
@@ -236,11 +239,16 @@ class MscMonitor:
     def _file_info(self, path: Path) -> dict[str, str | int]:
         rel = path.relative_to(self.mount_dir).as_posix()
         stat = path.stat()
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        sha = digest.hexdigest()
+        cached = self._stat_cache.get(rel)
+        if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+            sha = cached[2]
+        else:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            sha = digest.hexdigest()
+            self._stat_cache[rel] = (stat.st_size, stat.st_mtime_ns, sha)
         return {"rel": rel, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": sha,
                 "signature": f"{rel}|{stat.st_size}|{sha}"}
 
@@ -317,7 +325,7 @@ class MscMonitor:
             if current:
                 # A zero-byte write does not invoke configfs' store callback.
                 attr.write_text("\n", encoding="utf-8")
-                time.sleep(1)
+                time.sleep(0.4)
         return current or resolve_udc_device(self.config.udc_device)
 
     def _bind_gadget(self, udc: str) -> None:
@@ -335,7 +343,7 @@ class MscMonitor:
         if attr.exists():
             if attr.read_text(encoding="utf-8").strip():
                 attr.write_text("\n", encoding="utf-8")
-                time.sleep(0.3)
+                time.sleep(0.15)
 
     def _attach_backing_file(self) -> None:
         attr = self._mass_storage_file_attr()

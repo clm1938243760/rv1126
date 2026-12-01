@@ -131,8 +131,8 @@ class UploadConfig:
     endpoint: str = "http://192.0.2.139:9061/api/client/uploadOriginalReport"
     hospital_code: str = "tejian01"
     state_db: str = "/var/lib/gadget-msc-printer/state/jobs.sqlite3"
-    poll_interval_seconds: float = 5.0
-    file_stable_seconds: float = 2.0
+    poll_interval_seconds: float = 1.0
+    file_stable_seconds: float = 0.5
     timeout_seconds: int = 30
     retry_interval_seconds: int = 60
     max_attempts: int = 3
@@ -199,8 +199,8 @@ class MscConfig:
     mount_dir: str = "/var/lib/gadget-msc-printer/msc_mount"
     output_dir: str = "/var/lib/gadget-msc-printer/msc_files"
     state_dir: str = "/var/lib/gadget-msc-printer/state/msc"
-    stable_seconds: float = 2.0
-    quiet_seconds: float = 2.0
+    stable_seconds: float = 0.5
+    quiet_seconds: float = 1.0
     copy_recursive: bool = True
     ignore_names: list[str] = field(default_factory=lambda: ["System Volume Information", "$RECYCLE.BIN"])
     report_extensions: list[str] = field(

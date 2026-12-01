@@ -372,7 +372,10 @@ class ReportUploadWorker:
                 LOGGER.exception("report upload cycle failed")
             self._wake.clear()
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=max(0.5, self.config.poll_interval_seconds))
+                await asyncio.wait_for(
+                    self._wake.wait(),
+                    timeout=min(1.5, max(0.5, float(self.config.poll_interval_seconds))),
+                )
             except asyncio.TimeoutError:
                 pass
 
@@ -392,9 +395,9 @@ class ReportUploadWorker:
             origin = REPORT_ORIGIN.match(path.name)
             kind = origin[1] if origin else "print" if "_print_" in path.name else "msc" if "_msc_" in path.name else ""
             age = now - path.stat().st_mtime
-            if 0 <= age < self.config.file_stable_seconds:
-                continue
             new_msc = path.parent == root / MSC_NEW_REPORTS_DIR
+            if not new_msc and 0 <= age < self.config.file_stable_seconds:
+                continue
             if not new_msc and kind == "msc":
                 continue
             source = "msc" if new_msc else "printer" if kind == "print" else "unknown"
