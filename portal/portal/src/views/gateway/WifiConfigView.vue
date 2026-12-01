@@ -481,7 +481,10 @@ const wiredIp = computed(() => (wired.addresses?.[0] || "").split("/")[0]);
 const wifiIp = computed(() => (wifi.addresses?.[0] || "").split("/")[0]);
 const wiredPrefixOptions = computed(() => matchingPrefixOptions(wiredPrefixQuery.value));
 const wifiPrefixOptions = computed(() => matchingPrefixOptions(wifiPrefixQuery.value));
-const wifiClientDevices = computed(() => wifi.devices.filter((item) => !(hotspot.active && item.device === hotspot.device)));
+const wifiClientDevices = computed(() => {
+  const nonHotspot = wifi.devices.filter((item) => !(hotspot.active && item.device === hotspot.device));
+  return nonHotspot.length ? nonHotspot : wifi.devices;
+});
 const hotspotIdleText = computed(() => {
   if (!hotspot.active) return "热点未开启";
   if (!hotspot.idle_timeout_minutes) return "已停用";
@@ -806,7 +809,6 @@ async function connectWifi() {
     wifiForm.password = "";
     ElMessage.success(`已连接 ${data.ssid || wifiForm.ssid}`);
     await loadNetwork();
-    await scanNetworks();
   } catch (error) {
     ElMessage.error(errorMessage(error, "连接 Wi-Fi 失败"));
   } finally {
@@ -906,13 +908,21 @@ function networkLabel(item) {
 }
 
 function deviceLabel(item) {
+  if (hotspot.active && item.device === hotspot.device) {
+    return `${item.device} · 热点中（连接将关闭热点）`;
+  }
+  if (item.state === "unmanaged") {
+    return `${item.device} · 未托管`;
+  }
   return `${item.device} · ${item.state === "connected" ? "已连接" : "未连接"}`;
 }
 
 onMounted(async () => {
   await loadNetwork(true);
   if (wifi.available && wifi.radio_enabled) await scanNetworks();
-  refreshTimer = window.setInterval(() => loadNetwork(false), 10000);
+  refreshTimer = window.setInterval(() => {
+    if (!connecting.value && !scanning.value) loadNetwork(false);
+  }, 10000);
 });
 
 onBeforeUnmount(() => window.clearInterval(refreshTimer));

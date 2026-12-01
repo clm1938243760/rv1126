@@ -204,7 +204,7 @@ class MscConfig:
     copy_recursive: bool = True
     ignore_names: list[str] = field(default_factory=lambda: ["System Volume Information", "$RECYCLE.BIN"])
     report_extensions: list[str] = field(
-        default_factory=lambda: [".pdf", ".bmp", ".jpg", ".jpeg", ".png", ".dat", ".txt", ".csv", ".xml"]
+        default_factory=lambda: [".pdf", ".bmp", ".jpg", ".jpeg", ".png", ".dat", ".txt", ".csv", ".xml", ".fibx"]
     )
 
 

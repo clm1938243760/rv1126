@@ -95,6 +95,7 @@ msc:
     - .txt
     - .csv
     - .xml
+    - .fibx
 
 printer:
   enabled: true

@@ -144,11 +144,23 @@ class WifiManager:
         if connected:
             return connected["device"]
         available = next(
+            (
+                item
+                for item in devices
+                if item["connection"] != self.DEFAULT_HOTSPOT_CONNECTION and item["state"] != "unmanaged"
+            ),
+            None,
+        )
+        if available:
+            return available["device"]
+        available = next(
             (item for item in devices if item["connection"] != self.DEFAULT_HOTSPOT_CONNECTION),
             None,
         )
         if available:
             return available["device"]
+        if devices:
+            return devices[0]["device"]
         raise WifiError("Wi-Fi device not found")
 
     def _connection_profiles(self) -> list[dict[str, Any]]:
@@ -675,6 +687,87 @@ class WifiManager:
                 networks[item["ssid"]] = item
         return sorted(networks.values(), key=lambda item: (not item["active"], -item["signal"], item["ssid"]))
 
+    def _connection_profiles_with_uuid(self) -> list[dict[str, Any]]:
+        output = self._run(["-t", "-f", "UUID,NAME,TYPE,AUTOCONNECT", "connection", "show"])
+        profiles: list[dict[str, Any]] = []
+        for line in output.splitlines():
+            parts = split_nmcli_line(line)
+            if len(parts) < 4 or parts[2] not in {"wifi", "802-11-wireless"}:
+                continue
+            profiles.append(
+                {
+                    "uuid": parts[0],
+                    "name": parts[1],
+                    "autoconnect": parts[3].lower() == "yes",
+                }
+            )
+        return profiles
+
+    def _delete_matching_wifi_profiles(self, ssid: str) -> None:
+        try:
+            profiles = self._connection_profiles_with_uuid()
+        except WifiError:
+            return
+        for profile in profiles:
+            name = str(profile.get("name", ""))
+            uuid_value = str(profile.get("uuid", "")).strip()
+            if not uuid_value or name == self.DEFAULT_HOTSPOT_CONNECTION:
+                continue
+            matched = name == ssid or name.startswith(f"{ssid} ")
+            if not matched:
+                try:
+                    profile_ssid = self._run(
+                        ["-g", "802-11-wireless.ssid", "connection", "show", "uuid", uuid_value],
+                        timeout=10,
+                    ).strip()
+                    matched = profile_ssid == ssid
+                except WifiError:
+                    matched = False
+            if matched:
+                try:
+                    self._run(["connection", "delete", "uuid", uuid_value], timeout=15)
+                except WifiError:
+                    pass
+
+    def _ensure_wifi_ready(self, device: str) -> None:
+        try:
+            self._run_command(["rfkill", "unblock", "wifi"], timeout=5)
+        except (WifiError, OSError):
+            pass
+        try:
+            self._run(["radio", "wifi", "on"], timeout=10)
+        except WifiError:
+            pass
+        try:
+            devices = self._wifi_devices()
+        except WifiError:
+            return
+        target = next((item for item in devices if item["device"] == device), None)
+        if target is None:
+            return
+        if target["state"] == "unmanaged":
+            try:
+                self._run(["device", "set", device, "managed", "yes"], timeout=10)
+            except WifiError:
+                pass
+        if target["connection"] == self.DEFAULT_HOTSPOT_CONNECTION:
+            try:
+                self._run(["connection", "down", self.DEFAULT_HOTSPOT_CONNECTION], timeout=20)
+            except WifiError:
+                pass
+
+    def _find_profile_uuid(self, name: str, add_output: str = "") -> str:
+        for token in add_output.replace("(", " ").replace(")", " ").split():
+            if len(token) == 36 and token.count("-") == 4:
+                return token
+        try:
+            for profile in reversed(self._connection_profiles_with_uuid()):
+                if profile.get("name") == name and profile.get("uuid"):
+                    return str(profile["uuid"])
+        except WifiError:
+            pass
+        return ""
+
     def connect(
         self,
         ssid: str,
@@ -687,33 +780,123 @@ class WifiManager:
         value = self._validate_ssid(ssid)
         if len(password) > 64 or "\n" in password or "\r" in password:
             raise ValueError("invalid Wi-Fi password")
-        arguments = ["device", "wifi", "connect", value]
+        if password and not (8 <= len(password) <= 63 or (len(password) == 64 and all(c in "0123456789abcdefABCDEF" for c in password))):
+            raise ValueError("Wi-Fi password must contain 8 to 63 characters (or 64 hex digits)")
+
+        self._ensure_wifi_ready(selected)
+        try:
+            self._run(["device", "wifi", "rescan", "ifname", selected], timeout=15)
+        except WifiError:
+            pass
+
+        self._delete_matching_wifi_profiles(value)
+
+        add_output = self._run(
+            [
+                "connection",
+                "add",
+                "type",
+                "wifi",
+                "ifname",
+                selected,
+                "con-name",
+                value,
+                "autoconnect",
+                "yes" if autoconnect else "no",
+                "--",
+                "802-11-wireless.ssid",
+                value,
+            ],
+            timeout=20,
+        )
+        profile_uuid = self._find_profile_uuid(value, add_output)
+        target_ref = ["uuid", profile_uuid] if profile_uuid else [value]
+
+        modify_args = [
+            "connection",
+            "modify",
+            *target_ref,
+            "connection.interface-name",
+            selected,
+            "connection.autoconnect",
+            "yes" if autoconnect else "no",
+            "connection.autoconnect-priority",
+            "10",
+            "802-11-wireless.mode",
+            "infrastructure",
+            "802-11-wireless.hidden",
+            "yes" if hidden else "no",
+            "802-11-wireless.powersave",
+            "2",
+            "ipv4.method",
+            "auto",
+            "ipv4.route-metric",
+            "600",
+            "ipv6.route-metric",
+            "600",
+        ]
         if password:
-            arguments.extend(["password", password])
-        arguments.extend(["ifname", selected])
-        if hidden:
-            arguments.extend(["hidden", "yes"])
-        self._run(arguments, timeout=60, secrets=(password,))
+            modify_args.extend(
+                [
+                    "wifi-sec.key-mgmt",
+                    "wpa-psk",
+                    "wifi-sec.psk",
+                    password,
+                ]
+            )
+        self._run(modify_args, timeout=20, secrets=(password,))
+
+        if password:
+            try:
+                self._run(["connection", "modify", *target_ref, "wifi-sec.pmf", "1"], timeout=10)
+            except WifiError:
+                pass
+
+        try:
+            self._run(["connection", "up", *target_ref, "ifname", selected], timeout=45, secrets=(password,))
+        except WifiError as first_error:
+            if not password:
+                try:
+                    self._run(["connection", "delete", *target_ref], timeout=15)
+                except WifiError:
+                    pass
+                raise
+            # Fallback for WPA3-SAE-only access points
+            try:
+                self._run(
+                    [
+                        "connection",
+                        "modify",
+                        *target_ref,
+                        "wifi-sec.key-mgmt",
+                        "sae",
+                        "wifi-sec.psk",
+                        password,
+                        "wifi-sec.pmf",
+                        "3",
+                    ],
+                    timeout=15,
+                    secrets=(password,),
+                )
+                self._run(["connection", "up", *target_ref, "ifname", selected], timeout=45, secrets=(password,))
+            except WifiError:
+                try:
+                    self._run(["connection", "delete", *target_ref], timeout=15)
+                except WifiError:
+                    pass
+                raise first_error
+
         state = self.status()
+        if not state.get("connected"):
+            for _ in range(3):
+                time.sleep(1)
+                state = self.status()
+                if state.get("connected"):
+                    break
         connection = str(state.get("connection", ""))
         if not state.get("connected") or not connection:
             raise WifiError("Wi-Fi connection was not activated")
-        self._run(
-            [
-                "connection",
-                "modify",
-                connection,
-                "connection.autoconnect",
-                "yes" if autoconnect else "no",
-                "connection.autoconnect-priority",
-                "10",
-                "ipv4.route-metric",
-                "600",
-                "ipv6.route-metric",
-                "600",
-            ]
-        )
-        return self.status()
+        return state
 
     def disconnect(self, device: str = "") -> dict[str, Any]:
         selected = self._resolve_device(device)

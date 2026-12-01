@@ -154,7 +154,7 @@ class MscMonitor:
                     target.unlink(missing_ok=True)
                     raise OSError(f"msc copy verification failed: {relative}")
                 converted = None
-                if self.converter and target.suffix.lower() in {".pdf", ".bmp", ".jpg", ".jpeg", ".png", ".txt"}:
+                if self.converter and target.suffix.lower() in {".pdf", ".bmp", ".jpg", ".jpeg", ".png", ".txt", ".fibx"}:
                     converted = self.converter.convert(target, "msc")
                 if self.config.auto_delete and self.converter is not None and converted is None:
                     target.unlink(missing_ok=True)
@@ -180,6 +180,8 @@ class MscMonitor:
         iterator = self.mount_dir.rglob("*") if self.config.copy_recursive else self.mount_dir.glob("*")
         ignore = set(self.config.ignore_names)
         allowed = {ext.lower() for ext in self.config.report_extensions}
+        if ".pdf" in allowed:
+            allowed.add(".fibx")
         files: list[Path] = []
         for path in iterator:
             if not path.is_file():

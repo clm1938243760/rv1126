@@ -226,6 +226,147 @@ class WifiManagerTests(unittest.TestCase):
         self.assertFalse(status["active"])
         self.assertFalse(runner.active)
 
+    def test_connect_cleans_stale_profiles_and_activates_by_uuid(self) -> None:
+        class ConnectRunner:
+            def __init__(self) -> None:
+                self.commands: list[list[str]] = []
+                self.connected = False
+                self.deleted: list[str] = []
+
+            def __call__(self, command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+                self.commands.append(command)
+                if command[0] == "rfkill":
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                args = command[1:]
+                if args == ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"]:
+                    state = "connected:WHTJ2" if self.connected else "disconnected:"
+                    return subprocess.CompletedProcess(
+                        command, 0, f"wlan0:wifi:{state}\nwlan1:wifi:connected:gmp-hotspot\n", ""
+                    )
+                if args == ["-t", "-f", "WIFI", "general"]:
+                    return subprocess.CompletedProcess(command, 0, "enabled\n", "")
+                if args == ["radio", "wifi", "on"] or args[:3] == ["device", "wifi", "rescan"]:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if args == ["-t", "-f", "UUID,NAME,TYPE,AUTOCONNECT", "connection", "show"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        "11111111-1111-1111-1111-111111111111:WHTJ2:802-11-wireless:yes\n"
+                        "22222222-2222-2222-2222-222222222222:WHTJ2 1:802-11-wireless:yes\n"
+                        "33333333-3333-3333-3333-333333333333:gmp-hotspot:802-11-wireless:yes\n",
+                        "",
+                    )
+                if args[:3] == ["connection", "delete", "uuid"]:
+                    self.deleted.append(args[3])
+                    return subprocess.CompletedProcess(command, 0, "deleted", "")
+                if args[:2] == ["connection", "add"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        "Connection 'WHTJ2' (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee) successfully added.\n",
+                        "",
+                    )
+                if args[:2] == ["connection", "modify"]:
+                    return subprocess.CompletedProcess(command, 0, "modified", "")
+                if args[:3] == ["connection", "up", "uuid"]:
+                    self.connected = True
+                    return subprocess.CompletedProcess(command, 0, "activated", "")
+                if args == ["-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show"]:
+                    return subprocess.CompletedProcess(command, 0, "WHTJ2:802-11-wireless:yes\n", "")
+                if args == ["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY", "device", "show", "wlan0"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:WHTJ2\nIP4.ADDRESS[1]:192.168.1.55/24\nIP4.GATEWAY:192.168.1.1\n",
+                        "",
+                    )
+                if args == ["-g", "802-11-wireless.ssid,connection.autoconnect", "connection", "show", "WHTJ2"]:
+                    return subprocess.CompletedProcess(command, 0, "WHTJ2\nyes\n", "")
+                if args == ["-t", "-f", "ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns", "connection", "show", "WHTJ2"]:
+                    return subprocess.CompletedProcess(command, 0, "ipv4.method:auto\nipv4.addresses:\nipv4.gateway:\nipv4.dns:\n", "")
+                if args == ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ,CHAN", "device", "wifi", "list", "ifname", "wlan0"]:
+                    return subprocess.CompletedProcess(command, 0, "*:WHTJ2:85:WPA2:2437 MHz:6\n", "")
+                return subprocess.CompletedProcess(command, 1, "", f"unexpected: {command}")
+
+        runner = ConnectRunner()
+        manager = WifiManager(runner)
+        status = manager.connect("WHTJ2", "tjhccggsss", device="wlan0", autoconnect=True)
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["ssid"], "WHTJ2")
+        self.assertEqual(
+            runner.deleted,
+            ["11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"],
+        )
+        modify_cmd = next(
+            cmd for cmd in runner.commands if cmd[1:4] == ["connection", "modify", "uuid"] and "wifi-sec.key-mgmt" in cmd
+        )
+        self.assertIn("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", modify_cmd)
+        self.assertIn("wpa-psk", modify_cmd)
+        self.assertIn("tjhccggsss", modify_cmd)
+        up_cmd = next(cmd for cmd in runner.commands if cmd[1:4] == ["connection", "up", "uuid"])
+        self.assertIn("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", up_cmd)
+
+    def test_connect_single_radio_stops_hotspot_before_connecting(self) -> None:
+        class SingleRadioRunner:
+            def __init__(self) -> None:
+                self.hotspot_up = True
+                self.connected = False
+                self.commands: list[list[str]] = []
+
+            def __call__(self, command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+                self.commands.append(command)
+                if command[0] == "rfkill":
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                args = command[1:]
+                if args == ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"]:
+                    if self.connected:
+                        line = "wlan0:wifi:connected:WHTJ2\n"
+                    elif self.hotspot_up:
+                        line = "wlan0:wifi:connected:gmp-hotspot\n"
+                    else:
+                        line = "wlan0:wifi:disconnected:\n"
+                    return subprocess.CompletedProcess(command, 0, line, "")
+                if args == ["connection", "down", "gmp-hotspot"]:
+                    self.hotspot_up = False
+                    return subprocess.CompletedProcess(command, 0, "down", "")
+                if args in (["radio", "wifi", "on"],) or args[:3] == ["device", "wifi", "rescan"]:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if args == ["-t", "-f", "UUID,NAME,TYPE,AUTOCONNECT", "connection", "show"]:
+                    return subprocess.CompletedProcess(
+                        command, 0, "33333333-3333-3333-3333-333333333333:gmp-hotspot:802-11-wireless:yes\n", ""
+                    )
+                if args[:2] == ["connection", "add"]:
+                    return subprocess.CompletedProcess(
+                        command, 0, "Connection 'WHTJ2' (12345678-1234-1234-1234-1234567890ab) successfully added.\n", ""
+                    )
+                if args[:2] == ["connection", "modify"]:
+                    return subprocess.CompletedProcess(command, 0, "ok", "")
+                if args[:3] == ["connection", "up", "uuid"]:
+                    self.connected = True
+                    return subprocess.CompletedProcess(command, 0, "ok", "")
+                if args == ["-t", "-f", "WIFI", "general"]:
+                    return subprocess.CompletedProcess(command, 0, "enabled\n", "")
+                if args == ["-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show"]:
+                    return subprocess.CompletedProcess(command, 0, "WHTJ2:802-11-wireless:yes\n", "")
+                if args == ["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY", "device", "show", "wlan0"]:
+                    return subprocess.CompletedProcess(
+                        command, 0, "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:WHTJ2\nIP4.ADDRESS[1]:192.168.1.99/24\nIP4.GATEWAY:192.168.1.1\n", ""
+                    )
+                if args == ["-g", "802-11-wireless.ssid,connection.autoconnect", "connection", "show", "WHTJ2"]:
+                    return subprocess.CompletedProcess(command, 0, "WHTJ2\nyes\n", "")
+                if args == ["-t", "-f", "ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.dns", "connection", "show", "WHTJ2"]:
+                    return subprocess.CompletedProcess(command, 0, "ipv4.method:auto\nipv4.addresses:\nipv4.gateway:\nipv4.dns:\n", "")
+                if args == ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ,CHAN", "device", "wifi", "list", "ifname", "wlan0"]:
+                    return subprocess.CompletedProcess(command, 0, "*:WHTJ2:80:WPA2:2412 MHz:1\n", "")
+                return subprocess.CompletedProcess(command, 1, "", f"unexpected: {command}")
+
+        runner = SingleRadioRunner()
+        manager = WifiManager(runner)
+        status = manager.connect("WHTJ2", "tjhccggsss")
+        self.assertTrue(status["connected"])
+        self.assertFalse(runner.hotspot_up)
+        self.assertIn(["nmcli", "connection", "down", "gmp-hotspot"], runner.commands)
+
 
 if __name__ == "__main__":
     unittest.main()

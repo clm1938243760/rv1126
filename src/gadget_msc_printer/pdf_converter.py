@@ -6,8 +6,10 @@ import shutil
 import subprocess
 import tempfile
 import warnings
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
@@ -60,6 +62,9 @@ ESCP_REMOTE_COMMANDS = {
     b"JE": (1, b"\x00"),
 }
 ESCAPY_PROFILE_CONFIG_ROOT = Path("/etc/jvlei-escapy")
+FIBX_MAX_MEMBERS = 2000
+FIBX_MAX_XML_BYTES = 2 * 1024 * 1024
+FIBX_MAX_PDF_BYTES = 100 * 1024 * 1024
 
 
 class PdfConverter:
@@ -119,6 +124,10 @@ class PdfConverter:
                 # FAT timestamps are local-time values and can appear hours in the
                 # future on a UTC board. The generated report must use board time.
                 shutil.copyfile(path, target)
+            elif self._is_fibx(path):
+                if not self._fibx_to_pdf(path, target):
+                    target.unlink(missing_ok=True)
+                    return None
             elif xps_protocol:
                 if not self._xps_to_pdf(path, target):
                     target.unlink(missing_ok=True)
@@ -219,6 +228,87 @@ class PdfConverter:
     def _is_pdf(self, path: Path) -> bool:
         with path.open("rb") as handle:
             return handle.read(5) == b"%PDF-"
+
+    def _is_fibx(self, path: Path) -> bool:
+        return path.suffix.lower() == ".fibx" and zipfile.is_zipfile(path)
+
+    def _fibx_to_pdf(self, source: Path, target: Path) -> bool:
+        try:
+            with zipfile.ZipFile(source, "r") as archive:
+                infos = archive.infolist()
+                if len(infos) > FIBX_MAX_MEMBERS:
+                    self.last_error = f"FibroScan .fibx 归档成员过多 ({len(infos)})"
+                    return False
+
+                members_by_norm: dict[str, zipfile.ZipInfo] = {}
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    normalized = info.filename.replace("\\", "/").lstrip("/")
+                    parts = PurePosixPath(normalized).parts
+                    if not parts or ".." in parts:
+                        continue
+                    members_by_norm[normalized.lower()] = info
+
+                report_link = ""
+                exam_xml_info = members_by_norm.get("examreport.xml")
+                if exam_xml_info is not None and exam_xml_info.file_size <= FIBX_MAX_XML_BYTES:
+                    try:
+                        with archive.open(exam_xml_info, "r") as handle:
+                            xml_bytes = handle.read(FIBX_MAX_XML_BYTES + 1)
+                        if len(xml_bytes) <= FIBX_MAX_XML_BYTES:
+                            root = ET.fromstring(xml_bytes)
+                            node = root.find(".//ReportLink")
+                            if node is not None and node.text:
+                                report_link = node.text.strip().replace("\\", "/").lstrip("./")
+                    except (ET.ParseError, OSError, zipfile.BadZipFile):
+                        report_link = ""
+
+                selected: zipfile.ZipInfo | None = None
+                if report_link:
+                    selected = members_by_norm.get(report_link.lower())
+                if selected is None:
+                    selected = members_by_norm.get("report.pdf")
+                if selected is None:
+                    for norm_name, info in members_by_norm.items():
+                        if norm_name.endswith("/report.pdf"):
+                            selected = info
+                            break
+                if selected is None:
+                    for norm_name, info in members_by_norm.items():
+                        if norm_name.endswith(".pdf"):
+                            selected = info
+                            break
+
+                if selected is None:
+                    self.last_error = "FibroScan .fibx 文件中未找到内嵌 PDF 报告"
+                    LOGGER.warning("fibx archive contains no pdf report: %s", source)
+                    return False
+                if selected.file_size > FIBX_MAX_PDF_BYTES:
+                    self.last_error = f"FibroScan .fibx 内嵌 PDF 超过大小限制 ({selected.file_size} bytes)"
+                    return False
+
+                with archive.open(selected, "r") as handle:
+                    pdf_bytes = handle.read(FIBX_MAX_PDF_BYTES + 1)
+                if len(pdf_bytes) > FIBX_MAX_PDF_BYTES:
+                    self.last_error = "FibroScan .fibx 内嵌 PDF 解压后超过大小限制"
+                    return False
+                if not pdf_bytes.startswith(b"%PDF-"):
+                    self.last_error = f"FibroScan .fibx 内嵌文件不是有效 PDF: {selected.filename}"
+                    return False
+                target.write_bytes(pdf_bytes)
+                LOGGER.info(
+                    "extracted pdf from fibx: %s (%s, %d bytes) -> %s",
+                    source,
+                    selected.filename,
+                    len(pdf_bytes),
+                    target,
+                )
+                return True
+        except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+            self.last_error = f"解析 FibroScan .fibx 失败: {exc}"
+            LOGGER.warning("failed to extract pdf from fibx %s: %s", source, exc)
+            return False
 
     def _is_postscript(self, path: Path) -> bool:
         with path.open("rb") as handle:
