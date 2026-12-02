@@ -1,6 +1,6 @@
 {
   "name": "kickpi-k2b-report-gateway-portal",
-  "version": "0.81.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
