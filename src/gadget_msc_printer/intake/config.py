@@ -56,7 +56,7 @@ def ensure_name_split_fields(payload):
 def defaults():
     return {
         'version': 2, 'schema_revision': 1, 'enabled': True, 'report_enabled': True, 'mode': 'auto',
-        'removal_seconds': 0.3, 'preview_rotation': 90, 'display_rotation': 270,
+        'removal_seconds': 0.3, 'preview_enabled': True, 'preview_rotation': 90, 'display_rotation': 270,
         'active_profile': 'default',
         'hid': {'screen_width': 1920, 'screen_height': 1080, 'action_delay_ms': 150,
                 'start_delay_ms': 300, 'non_ascii_mode': 'alt_numpad_hex'},
@@ -129,7 +129,7 @@ def validate(payload):
         if value['display_rotation'] in (0, 180):
             value['display_rotation'] = (value['display_rotation'] + 90) % 360
         value['version'] = 2
-    for key in ('enabled', 'report_enabled'):
+    for key in ('enabled', 'report_enabled', 'preview_enabled'):
         if type(value[key]) is not bool: raise ValueError('业务开关必须为布尔值')
     if value['mode'] not in ('auto', 'manual'): raise ValueError('识别模式无效')
     number(value['removal_seconds'], '移除确认时间', 0.1, 5)

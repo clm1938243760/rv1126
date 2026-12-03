@@ -146,6 +146,10 @@ class ConfigWebApp:
                 web.get("/api/reports", self.reports),
                 web.get(r"/api/reports/{job_id:\d+}/download", self.download_report),
                 web.post(r"/api/reports/{job_id:\d+}/retry", self.retry_report),
+                web.post(
+                    r"/api/reports/{job_id:\d+}/select-application",
+                    self.select_report_application,
+                ),
                 web.get("/api/maintenance", self.maintenance_status),
                 web.post("/api/maintenance/cleanup", self.cleanup_now),
                 web.post("/api/upload/test", self.test_upload),
@@ -330,6 +334,7 @@ class ConfigWebApp:
                 "device_code": config.device.device_code,
                 "exam_doct": config.device.exam_doct,
                 "exam_doct_code": config.device.exam_doct_code,
+                "is_doctor_select": config.device.is_doctor_select,
                 "upload_enabled": config.upload.enabled,
                 "deduplicate": config.upload.deduplicate and config.msc.deduplicate,
                 "endpoint": config.upload.endpoint,
@@ -353,6 +358,13 @@ class ConfigWebApp:
         config.device.device_code = str(payload.get("device_code", config.device.device_code)).strip()
         config.device.exam_doct = str(payload.get("exam_doct", config.device.exam_doct)).strip()
         config.device.exam_doct_code = str(payload.get("exam_doct_code", config.device.exam_doct_code)).strip()
+        if "is_doctor_select" in payload:
+            if not isinstance(payload["is_doctor_select"], bool):
+                return web.json_response(
+                    {"ok": False, "error": "is_doctor_select must be a boolean"},
+                    status=400,
+                )
+            config.device.is_doctor_select = payload["is_doctor_select"]
         config.upload.enabled = bool(payload.get("upload_enabled", config.upload.enabled))
         if "deduplicate" in payload:
             if not isinstance(payload["deduplicate"], bool):
@@ -394,6 +406,7 @@ class ConfigWebApp:
                 config.device.device_code,
                 config.device.exam_doct,
                 config.device.exam_doct_code,
+                config.device.is_doctor_select,
             )
             await asyncio.to_thread(save_config, self.config_path, config)
         except (ValueError, OSError) as exc:
@@ -568,6 +581,7 @@ class ConfigWebApp:
                     config.device.device_code,
                     config.device.exam_doct,
                     config.device.exam_doct_code,
+                    config.device.is_doctor_select,
                 )
                 self.report_info = manager
                 self.uploader.report_info = manager
@@ -1524,6 +1538,39 @@ class ConfigWebApp:
         if changed:
             self.uploader.wake()
         return web.json_response({"ok": changed})
+
+    async def select_report_application(self, request: web.Request) -> web.Response:
+        job_id = int(request.match_info["job_id"])
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid JSON payload"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "invalid JSON payload"}, status=400)
+        report_no = str(payload.get("report_no", "")).strip()
+        if not report_no:
+            return web.json_response({"ok": False, "error": "请选择要上传的申请单"}, status=400)
+        config = load_config(self.config_path)
+        self.report_info.config = config.device
+        self.uploader.update_config(config.upload)
+        snapshot = None
+        try:
+            snapshot = await asyncio.to_thread(self.report_info.snapshot)
+        except ValueError:
+            snapshot = None
+        try:
+            updated = await asyncio.to_thread(
+                self.uploader.store.select_application,
+                job_id,
+                report_no,
+                snapshot,
+            )
+        except LookupError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        self.uploader.wake()
+        return web.json_response({"ok": True, "job": updated})
 
     async def maintenance_status(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True, **self.maintenance.status()})

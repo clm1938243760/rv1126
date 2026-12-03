@@ -45,6 +45,9 @@ TOASTS = {
     'receiving': ('报告接收中', '#87baff', '#132238', 'paper'),
     'uploading': ('报告上传中', '#87baff', '#132238', 'send'),
     'success': ('上传成功', '#76ddc3', '#102820', 'check'),
+    'awaiting_selection': ('待选申请单', '#f2ca79', '#2b2412', 'alert'),
+    'audited': ('报告已审核', '#ff919a', '#331d24', 'alert'),
+    'unmatched': ('未匹配申请单', '#f2ca79', '#2b2412', 'alert'),
     'failed': ('上传失败', '#ff919a', '#331d24', 'alert'),
 }
 

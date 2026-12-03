@@ -61,6 +61,20 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(notification(status, 111), '')
         report['activity'] = {'status': 'retry_wait', 'updated_at': 99}
         self.assertEqual(notification(status, 100), 'failed')
+        report['activity'] = {'status': 'awaiting_selection', 'updated_at': 99}
+        self.assertEqual(notification(status, 100), 'awaiting_selection')
+        report['activity'] = {
+            'status': 'exhausted',
+            'last_error': '当前报告已审核，无法上传！请取消审核后，再重新上传',
+            'updated_at': 99,
+        }
+        self.assertEqual(notification(status, 100), 'audited')
+        report['activity'] = {
+            'status': 'exhausted',
+            'last_error': '未匹配到申请单，已转入服务端待人工匹配',
+            'updated_at': 99,
+        }
+        self.assertEqual(notification(status, 100), 'unmatched')
         report['activity'] = {'status': 'uploading', 'updated_at': 99}
         self.assertEqual(notification(status, 120), 'uploading')
         self.assertEqual(notification({**status, 'report_enabled': False}, 100), '')

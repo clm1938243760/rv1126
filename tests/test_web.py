@@ -663,15 +663,33 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<DeviceCode>D-NEW</DeviceCode>", xml)
         self.assertIn("<ExamDoct>新医生</ExamDoct>", xml)
         self.assertIn("<ExamDoctCode>DOC-NEW</ExamDoctCode>", xml)
+        self.assertIn("<IsDoctorSelect>false</IsDoctorSelect>", xml)
         self.assertLess(xml.index("<ExamDoct>"), xml.index("<ExamDoctCode>"))
         self.assertNotIn("xmlns", xml)
         response = await self.client.get("/api/config", headers=headers)
         saved = await response.json()
+        self.assertFalse(saved["is_doctor_select"])
         self.assertNotIn("username", saved)
         self.assertNotIn("password", saved)
         self.assertEqual(saved["cleanup_interval_hours"], 12)
         self.assertEqual(saved["report_retention_days"], 45)
         self.assertEqual(saved["log_retention_days"], 21)
+
+        toggle_resp = await self.client.put(
+            "/api/config",
+            headers=headers,
+            json={
+                "device_code": "D-NEW",
+                "exam_doct": "新医生",
+                "exam_doct_code": "DOC-NEW",
+                "is_doctor_select": True,
+            },
+        )
+        self.assertEqual(toggle_resp.status, 200)
+        xml_after = (Path(self.temp.name) / "data" / "device" / "ReportInfo.xml").read_text(encoding="utf-8")
+        self.assertIn("<IsDoctorSelect>true</IsDoctorSelect>", xml_after)
+        saved_after = await (await self.client.get("/api/config", headers=headers)).json()
+        self.assertTrue(saved_after["is_doctor_select"])
 
     async def test_invalid_cleanup_config_does_not_modify_report_info(self) -> None:
         token, csrf = await self._login()
@@ -1041,6 +1059,71 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
 
         response = await self.client.get("/api/reports?start=20&end=10", headers=headers)
         self.assertEqual(response.status, 400)
+
+    async def test_select_report_application_api_handles_202_candidates(self) -> None:
+        token, csrf = await self._login()
+        headers = {"Cookie": f"gmp_session={token}", "X-CSRF-Token": csrf}
+        root = Path(self.temp.name) / "data" / "reports_pdf"
+        root.mkdir(parents=True, exist_ok=True)
+        report = root / "multi-select.pdf"
+        report.write_bytes(b"%PDF-1.4\nselect\n%%EOF\n")
+        snapshot = self.web.report_info.snapshot()
+        job_id = self.uploader.store.enqueue(report, snapshot, "msc", deduplicate=False)
+        self.assertIsNotNone(job_id)
+        self.uploader.store.finish(
+            int(job_id),
+            False,
+            1,
+            3,
+            60,
+            200,
+            "匹配到 2 条申请单，请选择目标申请单后重新上传",
+            '{"code":"SUCCESS","data":{"code":"202"}}',
+            outcome="awaiting_selection",
+            candidates=[
+                {
+                    "report_no": "RPT-200",
+                    "exam_state": "30",
+                    "exam_state_label": "检查中",
+                    "patient_name": "李四",
+                    "audited": False,
+                    "needs_confirm": False,
+                },
+                {
+                    "report_no": "RPT-201",
+                    "exam_state": "45",
+                    "exam_state_label": "审核报告",
+                    "patient_name": "李四",
+                    "audited": True,
+                    "needs_confirm": False,
+                },
+            ],
+        )
+
+        filtered = await self.client.get("/api/reports?status=awaiting_selection", headers=headers)
+        filtered_payload = await filtered.json()
+        self.assertEqual(filtered.status, 200)
+        self.assertEqual(filtered_payload["total"], 1)
+        self.assertEqual(len(filtered_payload["jobs"][0]["selection_candidates"]), 2)
+
+        audited_resp = await self.client.post(
+            f"/api/reports/{job_id}/select-application",
+            headers=headers,
+            json={"report_no": "RPT-201"},
+        )
+        self.assertEqual(audited_resp.status, 400)
+        self.assertIn("已审核", (await audited_resp.json())["error"])
+
+        selected_resp = await self.client.post(
+            f"/api/reports/{job_id}/select-application",
+            headers=headers,
+            json={"report_no": "RPT-200"},
+        )
+        selected_payload = await selected_resp.json()
+        self.assertEqual(selected_resp.status, 200, selected_payload)
+        self.assertTrue(selected_payload["ok"])
+        self.assertEqual(selected_payload["job"]["status"], "pending")
+        self.assertEqual(selected_payload["job"]["selected_report_no"], "RPT-200")
 
     async def test_manual_cleanup_requires_csrf_and_exposes_status(self) -> None:
         token, csrf = await self._login()

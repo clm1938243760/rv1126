@@ -221,6 +221,22 @@ class IntakeWorkflowTests(unittest.TestCase):
         self.controller.save_config(config)
         self.assertEqual(self.controller.config['schema_revision'], revision)
 
+    def test_preview_switch_validates_and_toggles_while_busy_without_changing_revision(self):
+        self.assertTrue(self.controller.config['preview_enabled'])
+        self.assertTrue(self.controller.snapshot()['preview_enabled'])
+        invalid = copy.deepcopy(self.controller.config)
+        invalid['preview_enabled'] = 'off'
+        with self.assertRaises(ValueError):
+            validate(invalid)
+        revision = self.controller.config['schema_revision']
+        self.controller.phase = 'waiting_entry'
+        config = copy.deepcopy(self.controller.config)
+        config['preview_enabled'] = False
+        saved = self.controller.save_config(config)
+        self.assertFalse(saved['preview_enabled'])
+        self.assertFalse(self.controller.snapshot()['preview_enabled'])
+        self.assertEqual(self.controller.config['schema_revision'], revision)
+
     def test_first_missing_sample_blocks_entry_before_confirmed_cancellation(self):
         self.present({'capture_id': 'round1', 'status': 'accepted',
                       'fields': {'patient_name': {'value': '测试'}, 'patient_id': {'value': 'T01'}}})

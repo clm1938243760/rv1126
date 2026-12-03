@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import socket
 import time
 from types import SimpleNamespace
@@ -123,6 +124,7 @@ class IntakeController:
             'paper_corners': self.live.get('paper_corners', []),
             **copy.deepcopy(self._overlay),
             'frame_size': self.live.get('frame_size', {}),
+            'preview_enabled': self.config['preview_enabled'],
             'preview_rotation': self.config['preview_rotation'], 'updated_at': time.time(),
             'button': read_json(self.run / 'button.json', {}),
         }
@@ -131,7 +133,7 @@ class IntakeController:
         # Business switches may be changed independently. Template/mode changes wait for this paper to end.
         value = validate(payload)
         comparison = copy.deepcopy(value)
-        for key in ('report_enabled', 'enabled', 'display_rotation', 'schema_revision'):
+        for key in ('report_enabled', 'enabled', 'preview_enabled', 'display_rotation', 'schema_revision'):
             comparison[key] = self.config[key]
         if self.phase in BUSY and comparison != self.config:
             raise RuntimeError('本次识别或录入尚未结束，请先取走申请单或等待填写完成')
@@ -144,6 +146,25 @@ class IntakeController:
             self.phase = 'disabled'
         self.publish_control()
         return self.config
+
+    async def sync_preview_service(self):
+        if os.name != 'posix' or not Path('/etc/systemd/system/rv1126b-gateway-preview.service').exists():
+            return
+        systemctl = shutil.which('systemctl')
+        if not systemctl:
+            return
+        action = 'start' if self.config.get('preview_enabled', True) else 'stop'
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                systemctl, action, 'rv1126b-gateway-preview.service',
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+            if proc.returncode != 0:
+                LOGGER.warning('preview service %s failed: %s', action, stderr.decode('utf-8', 'replace').strip())
+        except Exception as exc:
+            LOGGER.warning('preview service %s skipped: %s', action, exc)
 
     def invalidate(self, reason='paper_removed'):
         if self.capture_id:
@@ -377,6 +398,8 @@ class IntakeController:
         self.sock.setblocking(False)
         asyncio.get_running_loop().add_reader(self.sock.fileno(), self.on_button)
         self.loop_task = asyncio.create_task(self.run_loop())
+        if not self.config.get('preview_enabled', True):
+            await self.sync_preview_service()
 
     async def run_loop(self):
         while not self._stopping:

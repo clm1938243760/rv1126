@@ -103,6 +103,14 @@
           >
             <el-input v-model="form.exam_doct_code" maxlength="128" />
           </el-form-item>
+          <el-form-item label="多检查次数选单（IsDoctorSelect）">
+            <el-switch
+              v-model="form.is_doctor_select"
+              inline-prompt
+              active-text="是"
+              inactive-text="否"
+            />
+          </el-form-item>
         </div>
         <p v-if="status.xml_error" class="section-note">{{ status.xml_error }}</p>
       </section>
@@ -211,7 +219,7 @@
             <el-input v-model.trim="regForm.name" maxlength="128" placeholder="DESKTOP-FL4O4DI" />
           </el-form-item>
           <el-form-item label="客户端版本（clientVersion）">
-            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.0.0" />
+            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.1.0" />
           </el-form-item>
 
           <el-form-item
@@ -373,12 +381,12 @@ const boardDefaults = reactive({
   name: "",
   ip: "",
   mac_id: "",
-  client_version: "1.0.0"
+  client_version: "1.1.0"
 });
 const regForm = reactive({
   endpoint: "http://192.168.112.139:9081/api/client/saveTerminalConfig",
   name: "",
-  client_version: "1.0.0",
+  client_version: "1.1.0",
   hospital_code: "",
   hospital_area_code: "",
   dept_code: "",
@@ -424,6 +432,7 @@ const form = reactive({
   device_code: "",
   exam_doct: "",
   exam_doct_code: "",
+  is_doctor_select: false,
   upload_enabled: true,
   deduplicate: true,
   endpoint_host: "",
@@ -612,6 +621,7 @@ async function saveConfig() {
       device_code: form.device_code,
       exam_doct: form.exam_doct,
       exam_doct_code: form.exam_doct_code,
+      is_doctor_select: form.is_doctor_select,
       upload_enabled: form.upload_enabled,
       deduplicate: form.deduplicate,
       endpoint,

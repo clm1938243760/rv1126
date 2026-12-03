@@ -35,6 +35,7 @@ device:
   device_code: ""
   exam_doct: ""
   exam_doct_code: ""
+  is_doctor_select: false
   report_info_path: /var/lib/gadget-msc-printer/device/ReportInfo.xml
 
 upload:

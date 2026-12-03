@@ -223,6 +223,145 @@ class ReportUploadTests(unittest.TestCase):
         self.assertFalse(response_is_success(200, '{"data":{"code":203}}')[0])
         self.assertFalse(response_is_success(500, "error")[0])
 
+    def test_code_202_single_audited_report_blocks_without_auto_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self._worker(directory)
+            (self._msc_reports(directory) / "audited_msc_1.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            _UploadHandler.response_payload = {
+                "success": True,
+                "code": "SUCCESS",
+                "data": {
+                    "code": "202",
+                    "data": [
+                        {
+                            "reportNo": "RPT-AUDITED-1",
+                            "examState": "45",
+                            "patientName": "张三",
+                        }
+                    ],
+                },
+            }
+            worker.scan_once()
+            self.assertEqual(worker.process_ready(), 1)
+            job = worker.store.list_recent()[0]
+            self.assertEqual(job["status"], "exhausted")
+            self.assertIn("已审核", job["last_error"])
+            self.assertEqual(job["selection_candidates"], [])
+            self.assertIsNone(worker.store.next_ready(3))
+
+    def test_code_202_multiple_candidates_suspend_and_reupload_with_report_no(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self._worker(directory)
+            (self._msc_reports(directory) / "multi_msc_1.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            _UploadHandler.response_payload = {
+                "success": True,
+                "code": "SUCCESS",
+                "data": {
+                    "code": "202",
+                    "data": [
+                        {
+                            "reportNo": "RPT-OLD",
+                            "examState": "45",
+                            "patientId": "P001",
+                            "patientName": "张三",
+                            "examItemName": "肺功能",
+                            "reqTime": "2026-12-01 09:00:00",
+                        },
+                        {
+                            "reportNo": "RPT-NEW",
+                            "examState": "30",
+                            "patientId": "P001",
+                            "patientName": "张三",
+                            "examItemName": "动态心电图",
+                            "reqTime": "2026-12-03 10:30:00",
+                            "patientSource": "门诊",
+                            "outpatientNo": "MZ-100",
+                            "chargeStatus": 1,
+                        },
+                    ],
+                },
+            }
+            worker.scan_once()
+            self.assertEqual(worker.process_ready(), 1)
+            suspended = worker.store.list_recent()[0]
+            self.assertEqual(suspended["status"], "awaiting_selection")
+            self.assertIsNone(worker.store.next_ready(3))
+            candidates = suspended["selection_candidates"]
+            self.assertEqual([item["report_no"] for item in candidates], ["RPT-NEW", "RPT-OLD"])
+            self.assertTrue(candidates[1]["audited"])
+            self.assertEqual(candidates[0]["charge_status"], "已缴费")
+
+            with self.assertRaisesRegex(ValueError, "已审核"):
+                worker.store.select_application(int(suspended["id"]), "RPT-OLD")
+
+            updated = worker.store.select_application(
+                int(suspended["id"]),
+                "RPT-NEW",
+                worker.report_info.snapshot(),
+            )
+            self.assertEqual(updated["status"], "pending")
+            self.assertEqual(updated["selected_report_no"], "RPT-NEW")
+            self.assertEqual(updated["selection_candidates"], [])
+            # Global ReportInfo.xml on disk must remain untouched.
+            self.assertNotIn(b"<ReportNo>", worker.report_info.path.read_bytes())
+
+            _UploadHandler.response_payload = {
+                "success": True,
+                "code": "SUCCESS",
+                "data": {"code": "100"},
+            }
+            self.assertEqual(worker.process_ready(), 1)
+            uploaded = worker.store.list_recent()[0]
+            self.assertEqual(uploaded["status"], "uploaded")
+            self.assertIn(b"<ReportNo>RPT-NEW</ReportNo>", _UploadHandler.received)
+            self.assertIn(b"<DeviceCode>D-001</DeviceCode>", _UploadHandler.received)
+            self.assertIn(b"<IsDoctorSelect>false</IsDoctorSelect>", _UploadHandler.received)
+
+    def test_code_205_blocks_without_auto_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self._worker(directory)
+            (self._msc_reports(directory) / "unmatched_205.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            _UploadHandler.response_payload = {
+                "success": True,
+                "code": "SUCCESS",
+                "msg": "成功",
+                "data": {"code": "205", "data": None},
+            }
+            worker.scan_once()
+            self.assertEqual(worker.process_ready(), 1)
+            job = worker.store.list_recent()[0]
+            self.assertEqual(job["status"], "exhausted")
+            self.assertEqual(job["attempts"], 1)
+            self.assertIn("待人工匹配", job["last_error"])
+            self.assertIsNone(worker.store.next_ready(3))
+            self.assertIn(b"<IsDoctorSelect>false</IsDoctorSelect>", _UploadHandler.received)
+
+    def test_retry_after_selection_preserves_selected_report_no(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self._worker(directory)
+            (self._msc_reports(directory) / "retry_selected.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+            _UploadHandler.response_payload = {
+                "success": True,
+                "code": "SUCCESS",
+                "data": {
+                    "code": "202",
+                    "data": [
+                        {"reportNo": "RPT-1", "examState": "20", "reqTime": "2026-12-03 08:00:00"},
+                        {"reportNo": "RPT-2", "examState": "20", "reqTime": "2026-12-03 09:00:00"},
+                    ],
+                },
+            }
+            worker.scan_once()
+            worker.process_ready(one_only=True)
+            job_id = int(worker.store.list_recent()[0]["id"])
+            worker.store.select_application(job_id, "RPT-2", worker.report_info.snapshot())
+            _UploadHandler.response_payload = {"success": False, "code": "FAIL"}
+            worker.process_ready(one_only=True)
+            worker.store.retry(job_id, worker.report_info.snapshot())
+            _UploadHandler.response_payload = {"success": True, "code": "SUCCESS", "data": {"code": "100"}}
+            worker.process_ready(one_only=True)
+            self.assertIn(b"<ReportNo>RPT-2</ReportNo>", _UploadHandler.received)
+
 
 if __name__ == "__main__":
     unittest.main()

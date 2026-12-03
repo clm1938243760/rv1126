@@ -19,6 +19,9 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.controller = SimpleNamespace(run=self.root, start=AsyncMock(), close=AsyncMock())
+        self.controller.config = {'preview_enabled': True}
+        self.controller.sync_preview_service = AsyncMock()
+        self.controller.save_config = lambda payload: self.controller.config.update(payload) or self.controller.config
         application = SimpleNamespace(config_path=self.root / 'config.yaml', config=SimpleNamespace(runtime=SimpleNamespace(data_dir=str(self.root))), app=web.Application())
         with patch('gadget_msc_printer.intake.web.IntakeController', return_value=self.controller): install(application)
         self.client = TestClient(TestServer(application.app))
@@ -65,6 +68,24 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers['Location'], '/api/recognition/video/camera/whep/session-id')
         self.assertEqual(await response.read(), b'v=0\r\n')
         self.assertEqual(request.call_args.args[:2], ('POST', 'http://127.0.0.1:8891/camera/whep'))
+
+    async def test_disabled_preview_blocks_snapshot_and_webrtc_and_syncs_service(self):
+        from PIL import Image
+        path = self.root / 'preview.jpg'
+        Image.new('RGB', (64, 48), (30, 60, 90)).save(path, 'JPEG')
+        update = await self.client.put('/api/recognition/config', json={'preview_enabled': False})
+        self.assertEqual(update.status, 200)
+        self.controller.sync_preview_service.assert_awaited_once()
+
+        snap = await self.client.get('/api/recognition/preview')
+        self.assertEqual(snap.status, 503)
+        self.assertIn('摄像头预览已关闭', await snap.text())
+
+        with patch('gadget_msc_printer.intake.web.ClientSession') as session:
+            whep = await self.client.post('/api/recognition/video/camera/whep', data='v=0\r\n')
+            self.assertEqual(whep.status, 503)
+            self.assertIn('摄像头预览已关闭', await whep.text())
+            session.assert_not_called()
 
 
 class PreviewAccessTests(unittest.IsolatedAsyncioTestCase):

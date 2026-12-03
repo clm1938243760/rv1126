@@ -121,6 +121,7 @@ class DeviceConfig:
     device_code: str = ""
     exam_doct: str = ""
     exam_doct_code: str = ""
+    is_doctor_select: bool = False
     report_info_path: str = "/var/lib/gadget-msc-printer/device/ReportInfo.xml"
 
 
@@ -152,7 +153,7 @@ class CompanyUpdateConfig:
 class TerminalRegisterConfig:
     endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
     name: str = ""
-    client_version: str = "1.0.0"
+    client_version: str = "1.1.0"
     hospital_code: str = ""
     hospital_area_code: str = ""
     dept_code: str = ""

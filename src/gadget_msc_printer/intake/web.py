@@ -21,9 +21,12 @@ def install(application):
     async def config_get(request): return web.json_response({'ok': True, 'config': controller.config})
 
     async def config_put(request):
+        previous_preview = getattr(controller, 'config', {}).get('preview_enabled', True)
         try: value = controller.save_config(await request.json())
         except (ValueError, TypeError, KeyError) as exc: return web.json_response({'ok': False, 'error': str(exc)}, status=400)
         except RuntimeError as exc: return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+        if value.get('preview_enabled', True) != previous_preview and hasattr(controller, 'sync_preview_service'):
+            await controller.sync_preview_service()
         return web.json_response({'ok': True, 'config': value})
 
     async def status(request): return web.json_response({'ok': True, **controller.snapshot()})
@@ -58,6 +61,8 @@ def install(application):
         except OSError: return None
 
     async def preview(request):
+        if not getattr(controller, 'config', {}).get('preview_enabled', True):
+            raise web.HTTPServiceUnavailable(text='摄像头预览已关闭')
         data = await asyncio.to_thread(picture)
         if data is None: raise web.HTTPServiceUnavailable(text='摄像头预览尚未就绪')
         return web.Response(body=data, content_type='image/jpeg', headers={'Cache-Control': 'no-store'})
@@ -66,6 +71,8 @@ def install(application):
         path = request.match_info['path']
         if not re.fullmatch(r'camera/(?:reader\.js|whep(?:/[A-Za-z0-9_-]+)?)', path):
             raise web.HTTPNotFound()
+        if not getattr(controller, 'config', {}).get('preview_enabled', True):
+            raise web.HTTPServiceUnavailable(text='摄像头预览已关闭')
         if request.method not in {'GET', 'HEAD', 'OPTIONS', 'POST', 'PATCH', 'DELETE'}:
             raise web.HTTPMethodNotAllowed(request.method, ['GET', 'OPTIONS', 'POST', 'PATCH', 'DELETE'])
         data = await request.read()

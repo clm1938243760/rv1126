@@ -6,13 +6,14 @@
     <section class="surface business-controls" v-if="draft">
       <label>报告上传 <el-switch v-model="draft.report_enabled" @change="saveReportSwitch" /></label>
       <label>识别录入 <el-switch v-model="draft.enabled" @change="saveRecognitionSwitch" /></label>
+      <label>摄像头预览 <el-switch v-model="draft.preview_enabled" @change="savePreviewSwitch" /></label>
       <el-tag :type="status.phase === 'exception' ? 'danger' : 'success'">{{ phaseNames[status.phase] || '正在启动' }}</el-tag>
       <span>{{ reasonText }}</span>
     </section>
     <el-tabs v-if="draft" v-model="tab">
       <el-tab-pane label="画面与流程" name="live">
         <section class="surface live-grid">
-          <CameraPreview :rotation="draft.preview_rotation" :live="status" :active="tab === 'live'" />
+          <CameraPreview :rotation="draft.preview_rotation" :live="status" :active="tab === 'live'" :enabled="draft.preview_enabled" />
           <div>
             <h2>本次识别结果</h2><p>识别通过后，按设备上的 Enter 开始填写。</p>
             <p>青色为实时纸张边界；黄色为本次实际 OCR 区域；粉色为本次 OCR 文字框。</p>
@@ -150,10 +151,11 @@ const fieldLabelMap = computed(() => {
   return map;
 });
 const resultRows = computed(() => Object.entries(status.value.fields || {}).map(([key,item]) => ({name:fieldLabelMap.value[key] || key,value:item.value,score:Math.round((item.probability || 0)*100)+'%'})));
-async function load(){loading.value=true;try{const [c,s]=await Promise.all([api.get('/api/recognition/config'),api.get('/api/recognition/status')]);draft.value=c.data.config;status.value=s.data;draft.value.profiles.forEach(p=>p.fields.forEach(f=>{f.roi ||= [0,0,1,1];f.regex ||= '';f.max_distance ??= .25;f.min_length ??= 0;f.max_length ??= 4096;}));await loadHistory();}catch(e){ElMessage.error(errorMessage(e));}finally{loading.value=false;}}
+async function load(){loading.value=true;try{const [c,s]=await Promise.all([api.get('/api/recognition/config'),api.get('/api/recognition/status')]);draft.value=c.data.config;draft.value.preview_enabled=draft.value.preview_enabled!==false;status.value=s.data;draft.value.profiles.forEach(p=>p.fields.forEach(f=>{f.roi ||= [0,0,1,1];f.regex ||= '';f.max_distance ??= .25;f.min_length ??= 0;f.max_length ??= 4096;}));await loadHistory();}catch(e){ElMessage.error(errorMessage(e));}finally{loading.value=false;}}
 async function save(){saving.value=true;try{const r=await api.put('/api/recognition/config',draft.value);draft.value=r.data.config;ElMessage.success('配置已保存');}catch(e){ElMessage.error(errorMessage(e));}finally{saving.value=false;}}
 async function saveReportSwitch(){try{const r=await api.get('/api/recognition/config');r.data.config.report_enabled=draft.value.report_enabled;await api.put('/api/recognition/config',r.data.config);ElMessage.success('报告上传开关已更新');}catch(e){draft.value.report_enabled=!draft.value.report_enabled;ElMessage.error(errorMessage(e));}}
 async function saveRecognitionSwitch(){try{const r=await api.get('/api/recognition/config');r.data.config.enabled=draft.value.enabled;await api.put('/api/recognition/config',r.data.config);ElMessage.success(draft.value.enabled?'识别录入已启用':'识别录入已关闭；已开始的填写继续完成');}catch(e){draft.value.enabled=!draft.value.enabled;ElMessage.error(errorMessage(e));}}
+async function savePreviewSwitch(){try{const r=await api.get('/api/recognition/config');r.data.config.preview_enabled=draft.value.preview_enabled;await api.put('/api/recognition/config',r.data.config);ElMessage.success(draft.value.preview_enabled?'摄像头预览已开启':'摄像头预览已关闭');}catch(e){draft.value.preview_enabled=!draft.value.preview_enabled;ElMessage.error(errorMessage(e));}}
 async function loadHistory(){try{history.value=(await api.get('/api/recognition/history',{params:{limit:50,offset:historyOffset.value}})).data.items;}catch(e){ElMessage.error(errorMessage(e));}}
 function addProfile(){const p=JSON.parse(JSON.stringify(profile.value));p.id='profile_'+Date.now();p.name='新配置';draft.value.profiles.push(p);draft.value.active_profile=p.id;}
 async function deleteProfile(){try{await ElMessageBox.confirm('删除当前配置？','删除配置',{type:'warning'});draft.value.profiles=draft.value.profiles.filter(p=>p.id!==profile.value.id);draft.value.active_profile=draft.value.profiles[0].id;}catch{}}

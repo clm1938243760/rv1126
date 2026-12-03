@@ -40,6 +40,12 @@ def notification(status, now):
     if (report.get('upload_enabled') and updated >= received and 0 <= now - updated < RESULT_SECONDS):
         if stage == 'uploaded':
             return 'success'
+        if stage == 'awaiting_selection':
+            return 'awaiting_selection'
         if stage in ('retry_wait', 'exhausted'):
+            if stage == 'exhausted' and '已审核' in str(job.get('last_error', '')):
+                return 'audited'
+            if stage == 'exhausted' and '待人工匹配' in str(job.get('last_error', '')):
+                return 'unmatched'
             return 'failed'
     return 'receiving' if 0 <= now - received < RECEIVE_SECONDS else ''

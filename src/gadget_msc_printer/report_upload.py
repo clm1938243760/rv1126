@@ -11,11 +11,17 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import MSC_NEW_REPORTS_DIR, PdfConfig, UploadConfig
-from .report_info import ReportInfoManager, ReportInfoSnapshot
+from .report_info import (
+    ReportInfoManager,
+    ReportInfoSnapshot,
+    build_report_info_xml,
+    with_report_no,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -23,9 +29,45 @@ REPORT_STATUS_GROUPS = {
     "success": ("uploaded",),
     "failed": ("retry_wait", "exhausted"),
     "pending": ("pending", "uploading"),
+    "awaiting_selection": ("awaiting_selection",),
 }
 REPORT_STATUSES = {status for values in REPORT_STATUS_GROUPS.values() for status in values}
 REPORT_ORIGIN = re.compile(r"^\d{8}_\d{6}_\d{6}_(msc|print)_")
+EXAM_STATE_LABELS = {
+    "20": "未开始",
+    "30": "检查中",
+    "35": "已检查",
+    "40": "初步报告",
+    "45": "审核报告",
+    "50": "确认报告",
+}
+AUDITED_EXAM_STATES = frozenset({"45", "50"})
+REUPLOAD_CONFIRM_EXAM_STATES = frozenset({"35", "40"})
+AUDITED_BLOCK_MESSAGE = "当前报告已审核，无法上传！请取消审核后，再重新上传"
+NO_CANDIDATE_MESSAGE = "未匹配到可继续处理的申请单"
+UNMATCHED_205_MESSAGE = "未匹配到申请单，已转入服务端待人工匹配"
+
+REPORT_JOB_LEGACY_COLUMNS = (
+    "id",
+    "pdf_path",
+    "pdf_name",
+    "pdf_size",
+    "pdf_sha256",
+    "xml_content",
+    "xml_sha256",
+    "device_code",
+    "exam_doct_code",
+    "source",
+    "status",
+    "attempts",
+    "next_attempt_at",
+    "last_attempt_at",
+    "last_http_status",
+    "last_error",
+    "last_response",
+    "created_at",
+    "updated_at",
+)
 
 REPORT_JOB_COLUMNS_SQL = """
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,9 +87,18 @@ REPORT_JOB_COLUMNS_SQL = """
     last_http_status INTEGER,
     last_error TEXT NOT NULL DEFAULT '',
     last_response TEXT NOT NULL DEFAULT '',
+    selected_report_no TEXT NOT NULL DEFAULT '',
+    selection_candidates TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 """
+
+
+@dataclass(frozen=True)
+class UploadOutcome:
+    outcome: str
+    error: str = ""
+    candidates: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ReportJobStore:
@@ -73,11 +124,26 @@ class ReportJobStore:
                 connection.execute("ALTER TABLE report_jobs RENAME TO report_jobs_legacy")
                 connection.execute("DROP INDEX IF EXISTS report_jobs_ready")
                 connection.execute(f"CREATE TABLE report_jobs ({REPORT_JOB_COLUMNS_SQL})")
-                connection.execute("INSERT INTO report_jobs SELECT * FROM report_jobs_legacy")
+                legacy_columns = ", ".join(REPORT_JOB_LEGACY_COLUMNS)
+                connection.execute(
+                    f"INSERT INTO report_jobs ({legacy_columns}) SELECT {legacy_columns} FROM report_jobs_legacy"
+                )
                 connection.execute("DROP TABLE report_jobs_legacy")
                 LOGGER.info("report job database migrated for configurable deduplication")
             else:
                 connection.execute(f"CREATE TABLE IF NOT EXISTS report_jobs ({REPORT_JOB_COLUMNS_SQL})")
+            existing_columns = {
+                str(row["name"]).lower()
+                for row in connection.execute("PRAGMA table_info(report_jobs)").fetchall()
+            }
+            if "selected_report_no" not in existing_columns:
+                connection.execute(
+                    "ALTER TABLE report_jobs ADD COLUMN selected_report_no TEXT NOT NULL DEFAULT ''"
+                )
+            if "selection_candidates" not in existing_columns:
+                connection.execute(
+                    "ALTER TABLE report_jobs ADD COLUMN selection_candidates TEXT NOT NULL DEFAULT ''"
+                )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS report_jobs_ready ON report_jobs(status, next_attempt_at, id)"
             )
@@ -163,9 +229,20 @@ class ReportJobStore:
         http_status: int | None,
         error: str,
         response: str,
+        *,
+        outcome: str | None = None,
+        candidates: list[dict[str, Any]] | None = None,
     ) -> None:
         now = time.time()
-        if success:
+        serialized_candidates = ""
+        if outcome == "awaiting_selection":
+            status = "awaiting_selection"
+            next_attempt = 0.0
+            serialized_candidates = json.dumps(candidates or [], ensure_ascii=False)
+        elif outcome == "blocked":
+            status = "exhausted"
+            next_attempt = 0.0
+        elif success:
             status = "uploaded"
             next_attempt = 0.0
         elif attempts >= max_attempts:
@@ -178,43 +255,166 @@ class ReportJobStore:
             connection.execute(
                 """
                 UPDATE report_jobs SET status=?, next_attempt_at=?, last_http_status=?,
-                    last_error=?, last_response=?, updated_at=? WHERE id=?
+                    last_error=?, last_response=?, selection_candidates=?, updated_at=? WHERE id=?
                 """,
-                (status, next_attempt, http_status, error[:1000], response[:2000], now, job_id),
+                (
+                    status,
+                    next_attempt,
+                    http_status,
+                    error[:1000],
+                    response[:2000],
+                    serialized_candidates,
+                    now,
+                    job_id,
+                ),
             )
             connection.commit()
 
     def retry(self, job_id: int, snapshot: ReportInfoSnapshot | None = None) -> bool:
         now = time.time()
         with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status, selected_report_no, xml_content FROM report_jobs WHERE id=?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None or str(row["status"]) == "uploaded":
+                connection.commit()
+                return False
+            preserved_report_no = (
+                ""
+                if str(row["status"]) == "awaiting_selection"
+                else str(row["selected_report_no"] or "").strip()
+            )
             if snapshot is not None:
+                xml_bytes = build_report_info_xml(
+                    snapshot.device_code,
+                    snapshot.exam_doct,
+                    snapshot.exam_doct_code,
+                    report_no=preserved_report_no,
+                    is_doctor_select=snapshot.is_doctor_select,
+                )
+                xml_sha256 = hashlib.sha256(xml_bytes).hexdigest()
                 cursor = connection.execute(
                     """
                     UPDATE report_jobs
                     SET status='pending', attempts=0, next_attempt_at=0,
                         last_error='', xml_content=?, xml_sha256=?,
-                        device_code=?, exam_doct_code=?, updated_at=?
+                        device_code=?, exam_doct_code=?, selected_report_no=?,
+                        selection_candidates='', updated_at=?
                     WHERE id=? AND status != 'uploaded'
                     """,
                     (
-                        snapshot.content,
-                        snapshot.sha256,
+                        xml_bytes,
+                        xml_sha256,
                         snapshot.device_code,
                         snapshot.exam_doct_code,
+                        preserved_report_no,
                         now,
                         job_id,
                     ),
                 )
             else:
+                xml_bytes = with_report_no(bytes(row["xml_content"]), preserved_report_no)
+                xml_sha256 = hashlib.sha256(xml_bytes).hexdigest()
                 cursor = connection.execute(
                     """
                     UPDATE report_jobs SET status='pending', attempts=0, next_attempt_at=0,
-                        last_error='', updated_at=? WHERE id=? AND status != 'uploaded'
+                        last_error='', xml_content=?, xml_sha256=?, selected_report_no=?,
+                        selection_candidates='', updated_at=? WHERE id=? AND status != 'uploaded'
                     """,
-                    (now, job_id),
+                    (xml_bytes, xml_sha256, preserved_report_no, now, job_id),
                 )
             connection.commit()
             return cursor.rowcount > 0
+
+    def select_application(
+        self,
+        job_id: int,
+        report_no: str,
+        snapshot: ReportInfoSnapshot | None = None,
+        *,
+        allow_audited: bool = False,
+    ) -> dict[str, Any]:
+        normalized_report_no = str(report_no).strip()
+        if not normalized_report_no:
+            raise ValueError("请选择要上传的申请单")
+        now = time.time()
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM report_jobs WHERE id=?",
+                (int(job_id),),
+            ).fetchone()
+            if row is None:
+                connection.commit()
+                raise LookupError("report job not found")
+            if str(row["status"]) != "awaiting_selection":
+                connection.commit()
+                raise ValueError("当前报告不处于待选申请单状态")
+            candidates = _decode_candidates(row["selection_candidates"])
+            matched = next(
+                (
+                    item
+                    for item in candidates
+                    if str(item.get("report_no", "")).strip() == normalized_report_no
+                ),
+                None,
+            )
+            if matched is None:
+                connection.commit()
+                raise ValueError("所选申请单不在候选列表中")
+            if str(matched.get("exam_state", "")).strip() in AUDITED_EXAM_STATES and not allow_audited:
+                connection.commit()
+                raise ValueError(AUDITED_BLOCK_MESSAGE)
+            if snapshot is not None:
+                xml_bytes = build_report_info_xml(
+                    snapshot.device_code,
+                    snapshot.exam_doct,
+                    snapshot.exam_doct_code,
+                    report_no=normalized_report_no,
+                    is_doctor_select=snapshot.is_doctor_select,
+                )
+                device_code = snapshot.device_code
+                exam_doct_code = snapshot.exam_doct_code
+            else:
+                xml_bytes = with_report_no(bytes(row["xml_content"]), normalized_report_no)
+                device_code = str(row["device_code"])
+                exam_doct_code = str(row["exam_doct_code"])
+            xml_sha256 = hashlib.sha256(xml_bytes).hexdigest()
+            connection.execute(
+                """
+                UPDATE report_jobs
+                SET status='pending', attempts=0, next_attempt_at=0,
+                    last_error='', xml_content=?, xml_sha256=?,
+                    device_code=?, exam_doct_code=?,
+                    selected_report_no=?, selection_candidates='',
+                    updated_at=?
+                WHERE id=?
+                """,
+                (
+                    xml_bytes,
+                    xml_sha256,
+                    device_code,
+                    exam_doct_code,
+                    normalized_report_no,
+                    now,
+                    int(job_id),
+                ),
+            )
+            updated = connection.execute(
+                """
+                SELECT id, pdf_path, pdf_name, pdf_size, pdf_sha256, xml_sha256,
+                    device_code, exam_doct_code, source, status, attempts,
+                    next_attempt_at, last_attempt_at, last_http_status,
+                    last_error, last_response, selected_report_no,
+                    selection_candidates, created_at, updated_at
+                FROM report_jobs WHERE id=?
+                """,
+                (int(job_id),),
+            ).fetchone()
+            connection.commit()
+            return _format_job_row(updated)
 
     def get(self, job_id: int) -> dict[str, Any] | None:
         with closing(self._connect()) as connection:
@@ -222,7 +422,7 @@ class ReportJobStore:
                 "SELECT * FROM report_jobs WHERE id=?",
                 (int(job_id),),
             ).fetchone()
-        return None if row is None else dict(row)
+        return None if row is None else _format_job_row(row)
 
     def list_recent(self, limit: int = 50) -> list[dict[str, Any]]:
         with closing(self._connect()) as connection:
@@ -231,12 +431,13 @@ class ReportJobStore:
                 SELECT id, pdf_path, pdf_name, pdf_size, pdf_sha256, xml_sha256,
                     device_code, exam_doct_code, source, status, attempts,
                     next_attempt_at, last_attempt_at, last_http_status,
-                    last_error, last_response, created_at, updated_at
+                    last_error, last_response, selected_report_no,
+                    selection_candidates, created_at, updated_at
                 FROM report_jobs ORDER BY id DESC LIMIT ?
                 """,
                 (max(1, min(limit, 200)),),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [_format_job_row(row) for row in rows]
 
     def list_page(
         self,
@@ -282,14 +483,15 @@ class ReportJobStore:
                 SELECT id, pdf_path, pdf_name, pdf_size, pdf_sha256, xml_sha256,
                     device_code, exam_doct_code, source, status, attempts,
                     next_attempt_at, last_attempt_at, last_http_status,
-                    last_error, last_response, created_at, updated_at
+                    last_error, last_response, selected_report_no,
+                    selection_candidates, created_at, updated_at
                 FROM report_jobs{where_sql}
                 ORDER BY id DESC LIMIT ? OFFSET ?
                 """,
                 [*parameters, page_size, (page - 1) * page_size],
             ).fetchall()
         return {
-            "jobs": [dict(row) for row in rows],
+            "jobs": [_format_job_row(row) for row in rows],
             "page": page,
             "page_size": page_size,
             "pages": pages,
@@ -331,9 +533,10 @@ class ReportJobStore:
         with closing(self._connect()) as connection:
             row = connection.execute(
                 """
-                SELECT status, updated_at FROM report_jobs
+                SELECT status, last_error, updated_at FROM report_jobs
                 WHERE status='uploading' OR (updated_at>=? AND (
-                    status='uploaded' OR (status IN ('retry_wait', 'exhausted') AND last_error<>'')))
+                    status IN ('uploaded', 'awaiting_selection')
+                    OR (status IN ('retry_wait', 'exhausted') AND last_error<>'')))
                 ORDER BY CASE WHEN status='uploading' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1
                 """,
                 (since,),
@@ -417,26 +620,40 @@ class ReportUploadWorker:
             job = self.store.next_ready(self.config.max_attempts)
             if job is None:
                 break
-            success, status, error, response = self._upload(job)
+            outcome, status, response = self._upload(job)
             self.store.finish(
-                int(job["id"]), success, int(job["attempts"]), self.config.max_attempts,
-                self.config.retry_interval_seconds, status, error, response,
+                int(job["id"]),
+                outcome.outcome == "uploaded",
+                int(job["attempts"]),
+                self.config.max_attempts,
+                self.config.retry_interval_seconds,
+                status,
+                outcome.error,
+                response,
+                outcome=outcome.outcome,
+                candidates=outcome.candidates,
             )
             processed += 1
-            if success:
+            if outcome.outcome == "uploaded":
                 LOGGER.info("report uploaded: %s", job["pdf_path"])
+            elif outcome.outcome == "awaiting_selection":
+                LOGGER.warning(
+                    "report awaiting application selection: %s candidates=%d",
+                    job["pdf_path"],
+                    len(outcome.candidates),
+                )
             else:
-                LOGGER.error("report upload failed: %s error=%s", job["pdf_path"], error)
+                LOGGER.error("report upload failed: %s error=%s", job["pdf_path"], outcome.error)
             if one_only:
                 break
         return processed
 
-    def _upload(self, job: dict[str, Any]) -> tuple[bool, int | None, str, str]:
+    def _upload(self, job: dict[str, Any]) -> tuple[UploadOutcome, int | None, str]:
         pdf_path = Path(str(job["pdf_path"]))
         if not pdf_path.exists():
-            return False, None, "PDF file no longer exists", ""
+            return UploadOutcome("retry", "PDF file no longer exists"), None, ""
         if _sha256_file(pdf_path) != str(job["pdf_sha256"]):
-            return False, None, "PDF content changed after it was queued", ""
+            return UploadOutcome("retry", "PDF content changed after it was queued"), None, ""
         boundary = "----k2b-h618-gateway-%s" % uuid.uuid4().hex
         body = _multipart_body(
             boundary,
@@ -462,13 +679,129 @@ class ReportUploadWorker:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as result:
                 status = int(getattr(result, "status", result.getcode()))
                 response = result.read().decode("utf-8", errors="replace")
-            success, error = response_is_success(status, response)
-            return success, status, error, response
+            return classify_upload_response(status, response), status, response
         except urllib.error.HTTPError as exc:
             response = exc.read().decode("utf-8", errors="replace")
-            return False, int(exc.code), f"HTTP {exc.code}: {response[:500]}", response
+            return (
+                UploadOutcome("retry", f"HTTP {exc.code}: {response[:500]}"),
+                int(exc.code),
+                response,
+            )
         except Exception as exc:
-            return False, None, str(exc), ""
+            return UploadOutcome("retry", str(exc)), None, ""
+
+
+def classify_upload_response(status: int, text: str) -> UploadOutcome:
+    if 200 <= status < 300:
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return UploadOutcome("uploaded")
+        if isinstance(payload, dict):
+            outer_success = payload.get("success")
+            outer_code = str(payload.get("code", "")).upper()
+            data = payload.get("data")
+            if (
+                outer_success is not False
+                and outer_code not in {"FAIL", "FAILED", "ERROR"}
+                and (not outer_code or outer_code == "SUCCESS")
+                and isinstance(data, dict)
+            ):
+                data_code = str(data.get("code", "")).upper()
+                if data_code == "202":
+                    return _classify_code_202(data.get("data"))
+                if data_code == "205":
+                    return UploadOutcome("blocked", UNMATCHED_205_MESSAGE)
+    success, error = response_is_success(status, text)
+    return UploadOutcome("uploaded" if success else "retry", error)
+
+
+def _classify_code_202(raw_candidates: Any) -> UploadOutcome:
+    items = raw_candidates if isinstance(raw_candidates, list) else []
+    candidates = [
+        _normalize_application_candidate(item)
+        for item in items
+        if isinstance(item, dict)
+    ]
+    candidates.sort(key=lambda item: item.get("req_time", ""), reverse=True)
+    if len(candidates) > 1:
+        return UploadOutcome(
+            "awaiting_selection",
+            f"匹配到 {len(candidates)} 条申请单，请选择目标申请单后重新上传",
+            candidates,
+        )
+    if len(candidates) == 1 and candidates[0]["exam_state"] in AUDITED_EXAM_STATES:
+        return UploadOutcome("blocked", AUDITED_BLOCK_MESSAGE)
+    return UploadOutcome("blocked", NO_CANDIDATE_MESSAGE)
+
+
+def _pick_field(item: dict[str, Any], *names: str) -> Any:
+    lowered = {str(key).lower(): value for key, value in item.items()}
+    for name in names:
+        value = lowered.get(name.lower())
+        if value is not None:
+            return value
+    return None
+
+
+def _text_field(item: dict[str, Any], *names: str) -> str:
+    value = _pick_field(item, *names)
+    return "" if value is None else str(value).strip()
+
+
+def _normalize_application_candidate(item: dict[str, Any]) -> dict[str, Any]:
+    exam_state = _text_field(item, "examState")
+    age = _text_field(item, "age")
+    age_unit = _text_field(item, "ageUnit")
+    patient_source = _text_field(item, "patientSource")
+    inpatient_no = _text_field(item, "inpatientNo")
+    outpatient_no = _text_field(item, "outpatientNo")
+    charge_raw = _pick_field(item, "chargeStatus")
+    charge_status_label = {
+        "0": "未缴费",
+        "1": "已缴费",
+        "2": "退费",
+    }.get("" if charge_raw is None else str(charge_raw).strip(), "")
+    return {
+        "report_no": _text_field(item, "reportNo"),
+        "exam_state": exam_state,
+        "exam_state_label": EXAM_STATE_LABELS.get(exam_state, exam_state),
+        "exam_item_name": _text_field(item, "examItemName", "examItem"),
+        "patient_id": _text_field(item, "patientId"),
+        "patient_name": _text_field(item, "patientName"),
+        "sex": _text_field(item, "sex"),
+        "age": f"{age}{age_unit}" if age else "",
+        "req_time": _text_field(item, "reqTime"),
+        "his_exam_no": _text_field(item, "hisExamNo"),
+        "exam_item_count": _text_field(item, "examItemCount"),
+        "patient_source": patient_source,
+        "visit_no": inpatient_no if patient_source == "住院" else (outpatient_no or inpatient_no),
+        "charge_status": charge_status_label,
+        "visit_id": _text_field(item, "visitId"),
+        "req_dept_name": _text_field(item, "reqDeptName"),
+        "req_doc_name": _text_field(item, "reqDocName"),
+        "audited": exam_state in AUDITED_EXAM_STATES,
+        "needs_confirm": exam_state in REUPLOAD_CONFIRM_EXAM_STATES,
+    }
+
+
+def _decode_candidates(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+def _format_job_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    if "selection_candidates" in item:
+        item["selection_candidates"] = _decode_candidates(item["selection_candidates"])
+    return item
 
 
 def response_is_success(status: int, text: str) -> tuple[bool, str]:
