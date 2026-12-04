@@ -153,7 +153,7 @@ class CompanyUpdateConfig:
 class TerminalRegisterConfig:
     endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
     name: str = ""
-    client_version: str = "1.1.0"
+    client_version: str = "1.2.0"
     hospital_code: str = ""
     hospital_area_code: str = ""
     dept_code: str = ""
@@ -202,6 +202,7 @@ class MscConfig:
     state_dir: str = "/var/lib/gadget-msc-printer/state/msc"
     stable_seconds: float = 0.5
     quiet_seconds: float = 1.0
+    rebind_delay_seconds: float = 5.0
     copy_recursive: bool = True
     ignore_names: list[str] = field(default_factory=lambda: ["System Volume Information", "$RECYCLE.BIN"])
     report_extensions: list[str] = field(
@@ -466,6 +467,8 @@ def validate_config(config: AppConfig) -> None:
         raise ValueError("physical_printer.max_attempts must be at least 1")
     if not 32 <= config.msc.image_size_mb <= 4096:
         raise ValueError("msc.image_size_mb must be between 32 and 4096")
+    if not 0 <= config.msc.rebind_delay_seconds <= 60:
+        raise ValueError("msc.rebind_delay_seconds must be between 0 and 60")
     if not config.msc.label.strip() or len(config.msc.label.encode("ascii", errors="ignore")) != len(config.msc.label):
         raise ValueError("msc.label must contain ASCII characters")
     if len(config.msc.label) > 11 or any(char in config.msc.label for char in "\"*+,./:;<=>?[\\]|"):

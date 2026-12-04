@@ -10,6 +10,7 @@ namespace rk3568_camera {
 class RgaPreprocessor {
 public:
     cv::Mat ResizeNv12ToBgr(const Nv12Frame& frame, int width, int height) const;
+    cv::Mat ResizeNv12ToRgb(const Nv12Frame& frame, int width, int height) const;
     cv::Mat CropNv12ToBgr(const Nv12Frame& frame, const cv::Rect& crop) const;
 };
 

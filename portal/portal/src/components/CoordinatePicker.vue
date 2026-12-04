@@ -1,5 +1,5 @@
 <template>
-  <el-dialog :model-value="true" title="录入坐标确定" width="min(540px, 94vw)"
+  <el-dialog :model-value="true" title="录入坐标确定" width="min(540px, 94vw)" append-to-body
     :close-on-click-modal="false" @update:model-value="close" @opened="verify">
     <p class="coordinate-note">看着目标电脑的屏幕，拖动控制区把鼠标移到输入框。这里仅移动鼠标，不点击或填写。</p>
     <p class="coordinate-note">建议用手机或另一台电脑打开此页，避免在目标电脑上拖动时两个鼠标互相干扰。</p>

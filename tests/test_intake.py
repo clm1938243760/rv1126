@@ -12,7 +12,7 @@ import time
 from unittest import mock
 
 from gadget_msc_printer.intake.config import ConfigStore, defaults, validate
-from gadget_msc_printer.intake.controller import IntakeController
+from gadget_msc_printer.intake.controller import IntakeController, normalize_gender
 from gadget_msc_printer.intake.history import History
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +109,55 @@ class IntakeConfigTests(unittest.TestCase):
         self.assertEqual(worker.split_person_name('欧阳明'), ('欧阳', '明'))
         self.assertEqual(worker.split_person_name('司马相如'), ('司马', '相如'))
         self.assertEqual(worker.split_person_name('Zhang San'), ('Zhang', 'San'))
+
+    def test_gender_branch_action_validation_and_persistence(self):
+        config = defaults()
+        config['profiles'][0]['fields'].append({
+            'field_key': 'sex', 'label': '性别', 'label_aliases': ['性别'],
+            'enabled': True, 'required': False, 'position': 'right_then_below',
+            'char_type': 'any', 'fixed_length': 0, 'min_ocr_score': 0.65,
+        })
+        action = {
+            'type': 'gender_branch',
+            'field': 'sex',
+            'male_actions': [
+                {'type': 'click', 'x': 100, 'y': 200, 'delay_after_ms': 120},
+                {'type': 'click', 'x': 100, 'y': 240, 'delay_after_ms': 100},
+            ],
+            'female_actions': [
+                {'type': 'click', 'x': 100, 'y': 200, 'delay_after_ms': 120},
+                {'type': 'key', 'key': 'down', 'delay_after_ms': 80},
+                {'type': 'key', 'key': 'enter', 'delay_after_ms': 100},
+            ],
+            'delay_after_ms': 0,
+        }
+        config['profiles'][0]['actions'] = [action]
+        with tempfile.TemporaryDirectory() as directory:
+            store = ConfigStore(Path(directory) / 'recognition.json')
+            store.save(config)
+            self.assertEqual(store.load()['profiles'][0]['actions'], [action])
+
+        bad_field = copy.deepcopy(config)
+        bad_field['profiles'][0]['actions'][0]['field'] = 'missing_gender'
+        with self.assertRaises(ValueError):
+            validate(bad_field)
+
+        nested_branch = copy.deepcopy(config)
+        nested_branch['profiles'][0]['actions'][0]['male_actions'] = [copy.deepcopy(action)]
+        with self.assertRaisesRegex(ValueError, '嵌套'):
+            validate(nested_branch)
+
+        nested_in_condition = copy.deepcopy(config)
+        nested_in_condition['profiles'][0]['actions'] = [
+            {'type': 'condition', 'field': 'sex', 'equals': '男', 'action': copy.deepcopy(action)}
+        ]
+        with self.assertRaisesRegex(ValueError, '嵌套'):
+            validate(nested_in_condition)
+
+        bad_coords = copy.deepcopy(config)
+        bad_coords['profiles'][0]['actions'][0]['female_actions'] = [{'type': 'click', 'x': 99999, 'y': 10}]
+        with self.assertRaises(ValueError):
+            validate(bad_coords)
 
 
 class IntakeWorkflowTests(unittest.TestCase):
@@ -406,6 +455,61 @@ class PhysicalButtonWorkflowTests(unittest.IsolatedAsyncioTestCase):
             mock.call('yin hang', 10, 20, field='ward'),
         ])
         self.assertEqual(values, {'patient_name': '吕布 A12', 'ward': '银行'})
+
+    async def test_gender_branch_executes_matching_flow_and_skips_unknown(self):
+        self.assertEqual(normalize_gender('男'), 'male')
+        self.assertEqual(normalize_gender('男性'), 'male')
+        self.assertEqual(normalize_gender('M'), 'male')
+        self.assertEqual(normalize_gender('male'), 'male')
+        self.assertEqual(normalize_gender('1'), 'male')
+        self.assertEqual(normalize_gender('女'), 'female')
+        self.assertEqual(normalize_gender('女性'), 'female')
+        self.assertEqual(normalize_gender('F'), 'female')
+        self.assertEqual(normalize_gender('female'), 'female')
+        self.assertEqual(normalize_gender('2'), 'female')
+        self.assertEqual(normalize_gender('未知'), '')
+        self.assertEqual(normalize_gender(''), '')
+
+        controller = self.controller
+        controller.config['hid']['start_delay_ms'] = controller.config['hid']['action_delay_ms'] = 0
+        male_steps = [
+            {'type': 'click', 'x': 300, 'y': 400, 'delay_after_ms': 0},
+            {'type': 'click', 'x': 300, 'y': 440, 'delay_after_ms': 0},
+        ]
+        female_steps = [
+            {'type': 'click', 'x': 300, 'y': 400, 'delay_after_ms': 0},
+            {'type': 'key', 'key': 'down', 'delay_after_ms': 0},
+            {'type': 'key', 'key': 'enter', 'delay_after_ms': 0},
+        ]
+        actions = [{
+            'type': 'gender_branch',
+            'field': 'sex',
+            'male_actions': male_steps,
+            'female_actions': female_steps,
+        }]
+
+        for raw_gender, expected in (
+            ('男', male_steps),
+            ('M', male_steps),
+            ('1', male_steps),
+            ('女', female_steps),
+            ('F', female_steps),
+            ('2', female_steps),
+            ('未知', []),
+            ('', []),
+        ):
+            with self.subTest(raw_gender=raw_gender):
+                output = mock.MagicMock(_execute_configured_action=mock.AsyncMock())
+                with mock.patch('gadget_msc_printer.intake.controller.HidOutput', return_value=output):
+                    await controller.fill(
+                        {'id': 'test', 'actions': actions},
+                        {'sex': raw_gender},
+                        f'gender-{raw_gender or "empty"}',
+                        mock.MagicMock(),
+                    )
+                self.assertEqual(controller.phase, 'complete')
+                executed = [call.args[0] for call in output._execute_configured_action.await_args_list]
+                self.assertEqual(executed, expected)
 
 
 if __name__ == '__main__': unittest.main()

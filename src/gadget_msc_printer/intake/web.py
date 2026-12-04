@@ -40,6 +40,32 @@ def install(application):
             return web.json_response({'ok': False, 'error': str(exc)}, status=409)
         return web.json_response({'ok': True, **point})
 
+    async def qr_test(request):
+        try:
+            body = await request.json() if request.can_read_body else None
+        except Exception:
+            body = None
+        override = body.get('config') if isinstance(body, dict) and 'config' in body else None
+        test_code = str(body.get('code') or '').strip() if isinstance(body, dict) else ''
+        test_param_name = str(body.get('param_name') or '').strip() if isinstance(body, dict) else ''
+        try:
+            if test_code:
+                result = await controller.test_qr_query(test_code, override, param_name=test_param_name)
+            else:
+                result = await controller.test_qr_scan(override)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+        return web.json_response({'ok': True, **result})
+
+    async def qr_reset(request):
+        try:
+            snap = controller.reset_qr_round()
+        except RuntimeError as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=409)
+        return web.json_response({'ok': True, **snap})
+
     async def screen(request):
         from .screen import board_ip, png_preview
         value = controller.snapshot()
@@ -94,6 +120,8 @@ def install(application):
         web.get('/api/recognition/config', config_get), web.put('/api/recognition/config', config_put),
         web.get('/api/recognition/status', status), web.get('/api/recognition/history', history),
         web.post('/api/recognition/mouse-preview', mouse_preview),
+        web.post('/api/recognition/qr-test', qr_test),
+        web.post('/api/recognition/qr-reset', qr_reset),
         web.get('/api/recognition/screen', screen),
         web.get('/api/recognition/preview', preview),
         web.route('*', '/api/recognition/video/{path:.*}', video),

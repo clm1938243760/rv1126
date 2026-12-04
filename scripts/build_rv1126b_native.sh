@@ -12,6 +12,8 @@ cmake -S "$SOURCE" -B "$BUILD/native" \
  -DOpenCV_DIR="$VENDOR/3rdparty/opencv/opencv-linux-aarch64/share/OpenCV" \
  -DRKNN_INCLUDE_DIR="$SYSROOT/usr/include" -DRKNN_LIBRARY="$SYSROOT/usr/lib/aarch64-linux-gnu/librknnrt.so" \
  -DRGA_INCLUDE_DIR="$SYSROOT/usr/include/rga" -DRGA_LIBRARY="$SYSROOT/usr/lib/aarch64-linux-gnu/librga.so" \
+ -DRV1126B_QR_SCANNER=ON -DZXING_INCLUDE_DIR="$SYSROOT/usr/include" \
+ -DZXING_LIBRARY="$SYSROOT/usr/lib/aarch64-linux-gnu/libZXing.so.3" \
  -DRV1126B_MPP_PREVIEW=ON -DMPP_INCLUDE_DIR="$SYSROOT/usr/include/rockchip" \
  -DMPP_LIBRARY="$SYSROOT/usr/lib/aarch64-linux-gnu/librockchip_mpp.so" \
  -DCMAKE_INSTALL_PREFIX="$BUILD/release"

@@ -33,6 +33,30 @@ cv::Mat RgaPreprocessor::ResizeNv12ToBgr(const Nv12Frame& frame, int width, int 
     return output;
 }
 
+cv::Mat RgaPreprocessor::ResizeNv12ToRgb(const Nv12Frame& frame, int width, int height) const {
+    if (frame.dma_fd < 0 || frame.width <= 0 || frame.height <= 0 || width <= 0 || height <= 0) {
+        throw std::invalid_argument("invalid RGA preprocessing frame");
+    }
+    cv::Mat output(height, width, CV_8UC3);
+    rga_buffer_t source = wrapbuffer_fd(frame.dma_fd, frame.width, frame.height,
+                                        RK_FORMAT_YCbCr_420_SP, frame.width_stride,
+                                        frame.height_stride);
+    rga_buffer_t destination = wrapbuffer_virtualaddr(output.data, width, height,
+                                                       RK_FORMAT_RGB_888, width, height);
+    im_rect source_rect = {0, 0, frame.width, frame.height};
+    im_rect destination_rect = {0, 0, width, height};
+    im_rect pattern_rect = {0, 0, 0, 0};
+    rga_buffer_t pattern;
+    std::memset(&pattern, 0, sizeof(pattern));
+    const IM_STATUS status = improcess(source, destination, pattern, source_rect,
+                                       destination_rect, pattern_rect, 0);
+    if (status <= 0) {
+        throw std::runtime_error(std::string("RGA NV12 RGB preprocessing failed: ") +
+                                 imStrError(status));
+    }
+    return output;
+}
+
 cv::Mat RgaPreprocessor::CropNv12ToBgr(const Nv12Frame& frame, const cv::Rect& crop) const {
     if (frame.dma_fd < 0 || frame.width <= 0 || frame.height <= 0 || crop.width <= 0 ||
         crop.height <= 0 || crop.x < 0 || crop.y < 0 || crop.x + crop.width > frame.width ||

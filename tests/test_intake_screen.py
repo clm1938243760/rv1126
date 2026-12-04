@@ -3,7 +3,7 @@ import unittest
 
 from PIL import Image
 from gadget_msc_printer.intake.report_activity import notification
-from gadget_msc_printer.intake.screen import frame_image, png_preview, render, required_values
+from gadget_msc_printer.intake.screen import frame_image, png_preview, qr_notification, render, required_values
 
 
 class ScreenTests(unittest.TestCase):
@@ -83,6 +83,44 @@ class ScreenTests(unittest.TestCase):
         with Image.open(io.BytesIO(png_preview(self.state()))) as picture:
             self.assertEqual(picture.size, (368, 552))
             self.assertEqual(picture.format, 'PNG')
+
+    def test_qr_scanning_popup_only_shows_in_qr_mode_and_coexists_with_report_toast(self):
+        ocr_state = self.state()
+        self.assertEqual(qr_notification({**ocr_state, 'qr_scanning': True}, 100), '')
+        self.assertEqual(
+            render(ocr_state, now=100).tobytes(),
+            render({**ocr_state, 'qr_scanning': True}, now=100).tobytes(),
+        )
+
+        qr_idle = {**ocr_state, 'source_mode': 'qr_api', 'enabled': True, 'qr_scanning': False}
+        self.assertEqual(qr_notification(qr_idle, 100), '')
+        self.assertEqual(qr_notification({**qr_idle, 'phase': 'recognizing'}, 100), '')
+        self.assertEqual(qr_notification({**qr_idle, 'qr_scanning': True}, 100), 'scanning')
+        self.assertEqual(qr_notification({**qr_idle, 'qr_scanning': False, 'qr_scan_started_at': 99.9}, 100), '')
+        self.assertEqual(qr_notification({**qr_idle, 'enabled': False, 'qr_scanning': True}, 100), '')
+        self.assertEqual(qr_notification({**qr_idle, 'phase': 'entering', 'qr_scanning': True}, 100), '')
+        self.assertEqual(qr_notification({**qr_idle, 'phase': 'exception', 'reason': 'camera_unavailable', 'qr_scanning': True}, 100), '')
+
+        idle_img = render(qr_idle, now=100)
+        scanning_img = render({**qr_idle, 'qr_scanning': True}, now=100)
+        # Main recognition area stays intact; bottom-left changes while bottom-right IP area stays intact
+        self.assertEqual(idle_img.crop((0, 0, 552, 288)).tobytes(), scanning_img.crop((0, 0, 552, 288)).tobytes())
+        self.assertNotEqual(idle_img.crop((0, 290, 248, 368)).tobytes(), scanning_img.crop((0, 290, 248, 368)).tobytes())
+        self.assertEqual(idle_img.crop((320, 290, 552, 368)).tobytes(), scanning_img.crop((320, 290, 552, 368)).tobytes())
+
+        # Coexistence with bottom-right report upload toast leaves a clean black gap between the two popups
+        both_state = {
+            **qr_idle,
+            'qr_scanning': True,
+            'report': {'upload_enabled': True, 'activity': {'status': 'uploading', 'updated_at': 99}},
+        }
+        both_img = render(both_state, now=100)
+        self.assertEqual(idle_img.crop((0, 0, 552, 288)).tobytes(), both_img.crop((0, 0, 552, 288)).tobytes())
+        # Gap column x=246 at y=310 (middle of toast height) must be pure black (no overlap)
+        self.assertEqual(both_img.getpixel((246, 310)), (0, 0, 0))
+        # Portrait orientation also renders cleanly with a black gap between popups
+        portrait = render(both_state, size=(368, 552), now=100)
+        self.assertEqual(portrait.getpixel((164, 500)), (0, 0, 0))
 
 
 if __name__ == '__main__': unittest.main()

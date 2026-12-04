@@ -19,6 +19,15 @@ from .config import BUSY, RUN, ConfigStore, active_profile, validate
 from .history import History
 from .geometry import capture_overlay
 from .pinyin import to_pinyin
+from .qr_query import (
+    decode_codes_from_jpeg,
+    extract_candidates,
+    map_record_to_fields,
+    query_api_for_code,
+    query_code_for_test,
+    scan_and_query_codes,
+    scan_and_query_jpeg,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +37,15 @@ def read_json(path, default=None):
         value = json.loads(Path(path).read_text(encoding='utf-8'))
         return value if isinstance(value, dict) else default
     except (OSError, ValueError): return default
+
+
+def normalize_gender(value):
+    text = str(value or '').strip().lower()
+    if text in ('男', '男性', 'm', 'male', '1'):
+        return 'male'
+    if text in ('女', '女性', 'f', 'female', '2'):
+        return 'female'
+    return ''
 
 
 class IntakeController:
@@ -68,14 +86,44 @@ class IntakeController:
         self._latest_stage = ''
         self._stopping = False
         self._manual_requested_at = 0.0
+        self.scanned_code = ''
+        self.qr_polygons = []
+        self.qr_engine = ''
+        self._qr_task = None
+        self._qr_last_mtime = None
+        self._qr_last_native_mtime = None
+        self._qr_last_scan_at = 0.0
+        self._qr_absent_since = None
+        self._qr_last_queried_code = ''
+        self._qr_last_failed_at = 0.0
+        self._qr_not_found_cache = {}
+        self._qr_error_cache = {}
+        self._qr_manual_pending = False
+        self._qr_once_trigger = 0
+        self._qr_accepted_wake = 0
+        self._qr_once_in_flight = False
+        self._qr_scanning = False
+        self._qr_scan_started_at = 0.0
+        self.qr_decoder = decode_codes_from_jpeg
+        self.qr_querier = query_api_for_code
         logging.getLogger('gadget_msc_printer.hid_runtime.hid_output').disabled = True
         self.publish_control()
 
     def publish_control(self):
         profile = active_profile(self.config)
         region = profile['region']
+        ocr_active = self.config['enabled'] and self.config.get('source_mode', 'ocr') == 'ocr' and self.phase != 'entering'
+        qr_active = self.config['enabled'] and self.config.get('source_mode', 'ocr') == 'qr_api' and self.phase != 'entering'
+        qr_filling = self.config['enabled'] and self.config.get('source_mode', 'ocr') == 'qr_api' and self.phase == 'entering'
+        qr_include_barcodes = bool(self.config.get('qr_api', {}).get('include_barcodes', False))
         values = {
-            'RECOGNITION_ENABLED': int(self.config['enabled'] and self.phase != 'entering'),
+            'RECOGNITION_ENABLED': int(ocr_active),
+            'QR_SCAN_ENABLED': int(qr_active),
+            'QR_FILLING': int(qr_filling),
+            'QR_INCLUDE_BARCODES': int(qr_include_barcodes),
+            'QR_SCAN_ONCE_TRIGGER': self._qr_once_trigger,
+            'QR_ACCEPTED_WAKE': self._qr_accepted_wake,
+            'QR_STATIC_TIMEOUT_MS': 1200,
             'RECOGNITION_MANUAL': int(self.config['mode'] == 'manual'),
             'MANUAL_TRIGGER': self.trigger,
             'CANCEL_GENERATION': self.cancel_generation,
@@ -94,7 +142,22 @@ class IntakeController:
             atomic_write_text(self.run / 'camera.env', text, 0o600)
             self._control_text = text
 
+    def _update_qr_scanning_state(self):
+        qr_mode = self.config.get('source_mode', 'ocr') == 'qr_api'
+        can_scan = qr_mode and bool(self.config['enabled']) and self.camera_ready and self.phase not in ('disabled', 'entering')
+        # Reflect strictly whether the native RGA + RKNN + decode QR pipeline is actively running.
+        active = can_scan and (
+            self.live.get('reason') == 'qr_mode_live'
+            or self._qr_once_in_flight
+        )
+        if active and not self._qr_scanning:
+            self._qr_scan_started_at = time.time()
+        elif not active:
+            self._qr_scan_started_at = 0.0
+        self._qr_scanning = active
+
     def snapshot(self):
+        self._update_qr_scanning_state()
         profile = active_profile(self.config)
         ocr_path = self.run/'native-ocr.json'
         try: stamp = (self.capture_id, ocr_path.stat().st_mtime_ns)
@@ -110,7 +173,8 @@ class IntakeController:
             'phase': self.phase, 'reason': self.reason, 'capture_id': self.capture_id,
             'fields': copy.deepcopy(self.fields), 'timings': copy.deepcopy(self.timings),
             'enabled': self.config['enabled'], 'report_enabled': self.config['report_enabled'],
-            'mode': self.config['mode'], 'active_profile': self.config['active_profile'],
+            'mode': self.config['mode'], 'source_mode': self.config.get('source_mode', 'ocr'),
+            'active_profile': self.config['active_profile'],
             'profile_name': profile['name'],
             'schema_revision': self.config['schema_revision'],
             'field_labels': {item['field_key']: item.get('label') or item['field_key']
@@ -123,6 +187,11 @@ class IntakeController:
             'paper_detected': bool(self.live.get('paper_detected')),
             'paper_corners': self.live.get('paper_corners', []),
             **copy.deepcopy(self._overlay),
+            'qr_code': self.scanned_code,
+            'qr_polygons': copy.deepcopy(self.qr_polygons),
+            'qr_engine': self.qr_engine,
+            'qr_scanning': self._qr_scanning,
+            'qr_scan_started_at': self._qr_scan_started_at,
             'frame_size': self.live.get('frame_size', {}),
             'preview_enabled': self.config['preview_enabled'],
             'preview_rotation': self.config['preview_rotation'], 'updated_at': time.time(),
@@ -135,15 +204,31 @@ class IntakeController:
         comparison = copy.deepcopy(value)
         for key in ('report_enabled', 'enabled', 'preview_enabled', 'display_rotation', 'schema_revision'):
             comparison[key] = self.config[key]
+        if self.phase != 'entering':
+            comparison['source_mode'] = self.config.get('source_mode', 'ocr')
         if self.phase in BUSY and comparison != self.config:
             raise RuntimeError('本次识别或录入尚未结束，请先取走申请单或等待填写完成')
         was_enabled = self.config['enabled']
+        previous_source = self.config.get('source_mode', 'ocr')
         self.config = self.store.save(value)
         if was_enabled and not self.config['enabled'] and self.phase != 'entering':
             self.invalidate('recognition_disabled')
             native = read_json(self.run / 'native-status.json', {})
             if native.get('capture_id'): self.invalid.add(native['capture_id'])
             self.phase = 'disabled'
+            self._qr_scanning = False
+            self._qr_scan_started_at = 0.0
+        elif previous_source != self.config.get('source_mode', 'ocr') and self.phase != 'entering':
+            self.invalidate('source_mode_changed')
+            native = read_json(self.run / 'native-status.json', {})
+            if native.get('capture_id'): self.invalid.add(native['capture_id'])
+            self._qr_last_queried_code = ''
+            self._qr_not_found_cache.clear()
+            self._qr_error_cache.clear()
+            self._qr_absent_since = None
+            self._qr_accepted_wake = 0
+            self._qr_scanning = False
+            self._qr_scan_started_at = 0.0
         self.publish_control()
         return self.config
 
@@ -180,8 +265,481 @@ class IntakeController:
         self.conflict_fields = []
         self.ready_at = float('inf')
         self._manual_requested_at = 0.0
+        self.scanned_code = ''
+        self.qr_polygons = []
+        self._qr_manual_pending = False
         self.phase = 'waiting_paper'
         self.reason = reason
+
+    def reset_qr_round(self):
+        if self.phase == 'entering':
+            raise RuntimeError('当前正在录入，无法重置')
+        self._qr_last_queried_code = ''
+        self._qr_last_failed_at = 0.0
+        self._qr_not_found_cache.clear()
+        self._qr_error_cache.clear()
+        self._qr_absent_since = None
+        self._qr_accepted_wake = 0
+        self._qr_scanning = False
+        self._qr_scan_started_at = 0.0
+        self.invalidate('qr_reset')
+        self.reason = 'press_enter_to_recognize' if self.config['mode'] == 'manual' else ''
+        self.publish_control()
+        return self.snapshot()
+
+    def _ack_qr_wake(self, wake_id):
+        if wake_id > 0 and self._qr_accepted_wake != wake_id:
+            self._qr_accepted_wake = wake_id
+            self.publish_control()
+
+    def _is_qr_code_cached_miss(self, code_value, now):
+        nf_until = self._qr_not_found_cache.get(code_value, 0.0)
+        if nf_until > now:
+            return 'not_found'
+        if nf_until:
+            self._qr_not_found_cache.pop(code_value, None)
+        err_until = self._qr_error_cache.get(code_value, 0.0)
+        if err_until > now:
+            return 'error'
+        if err_until:
+            self._qr_error_cache.pop(code_value, None)
+        return ''
+
+    def _cache_qr_miss(self, code_value, kind, ttl):
+        target = self._qr_not_found_cache if kind == 'not_found' else self._qr_error_cache
+        now = time.monotonic()
+        if len(target) >= 64:
+            expired = [k for k, v in target.items() if v <= now]
+            for k in expired:
+                target.pop(k, None)
+            if len(target) >= 64:
+                target.pop(next(iter(target)), None)
+        target[code_value] = now + ttl
+
+    async def _run_manual_native_qr(self, include_barcodes):
+        payload = await self._request_native_qr_once(include_barcodes)
+        if payload is not None:
+            await self._run_qr_scan_once(None, manual=True, native_qr=payload)
+            return
+        preview_path = self.run / 'preview.jpg'
+        try:
+            jpeg_bytes = preview_path.read_bytes()
+        except OSError:
+            self.phase, self.reason = 'exception', 'qr_not_found'
+            return
+        await self._run_qr_scan_once(jpeg_bytes, manual=True, native_qr=None)
+
+    def _gateway_upload_defaults(self):
+        try:
+            gateway = load_config(self.gateway_config_path)
+            return gateway.upload.endpoint, gateway.upload.hospital_code
+        except Exception:
+            return '', ''
+
+    def _read_fresh_native_qr(self, max_age=2.0):
+        qr_path = self.run / 'native-qr.json'
+        try:
+            stat = qr_path.stat()
+        except OSError:
+            return None, None
+        if time.time() - stat.st_mtime > max_age:
+            return None, None
+        payload = read_json(qr_path, None)
+        if not isinstance(payload, dict) or not payload.get('ok'):
+            return None, None
+        return stat.st_mtime_ns, payload
+
+    async def _request_native_qr_once(self, include_barcodes):
+        live_path = self.run / 'live-detection.json'
+        try:
+            if time.time() - live_path.stat().st_mtime > 2.0:
+                return None
+        except OSError:
+            return None
+        self._qr_once_trigger += 1
+        target_trigger = self._qr_once_trigger
+        prev_include = bool(self.config.get('qr_api', {}).get('include_barcodes', False))
+        self._qr_once_in_flight = True
+        try:
+            if bool(include_barcodes) != prev_include:
+                self.config.setdefault('qr_api', {})['include_barcodes'] = bool(include_barcodes)
+                self.publish_control()
+                self.config['qr_api']['include_barcodes'] = prev_include
+            else:
+                self.publish_control()
+            deadline = time.monotonic() + 0.9
+            while time.monotonic() < deadline:
+                _, payload = self._read_fresh_native_qr(max_age=2.0)
+                if payload and payload.get('trigger') == target_trigger:
+                    if bool(include_barcodes) != prev_include:
+                        self.publish_control()
+                    return payload
+                await asyncio.sleep(0.03)
+            if bool(include_barcodes) != prev_include:
+                self.publish_control()
+            _, payload = self._read_fresh_native_qr(max_age=1.5)
+            if payload and bool(payload.get('include_barcodes', False)) == bool(include_barcodes):
+                return payload
+            return None
+        finally:
+            self._qr_once_in_flight = False
+
+    async def test_qr_scan(self, override_config=None):
+        config = validate(override_config) if override_config is not None else self.config
+        profile = active_profile(config)
+        upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
+        include_barcodes = bool(config['qr_api'].get('include_barcodes', False))
+        if self.qr_decoder is decode_codes_from_jpeg:
+            native_payload = await self._request_native_qr_once(include_barcodes)
+            if native_payload is not None:
+                return await asyncio.to_thread(
+                    scan_and_query_codes,
+                    native_payload.get('codes') or [],
+                    profile,
+                    config['qr_api'],
+                    upload_endpoint=upload_endpoint,
+                    default_hospital_code=default_hospital_code,
+                    querier=self.qr_querier,
+                    engine=str(native_payload.get('engine') or 'rknn_zxing'),
+                    scan_timings=native_payload.get('timings') or {},
+                )
+        preview_path = self.run / 'preview.jpg'
+        try:
+            stat = preview_path.stat()
+            if time.time() - stat.st_mtime > 5:
+                raise RuntimeError('摄像头画面尚未就绪，请检查摄像头状态')
+            jpeg_bytes = preview_path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError('摄像头画面尚未就绪，请检查摄像头状态') from exc
+        return await asyncio.to_thread(
+            scan_and_query_jpeg,
+            jpeg_bytes,
+            profile,
+            config['qr_api'],
+            upload_endpoint=upload_endpoint,
+            default_hospital_code=default_hospital_code,
+            decoder=self.qr_decoder,
+            querier=self.qr_querier,
+        )
+
+    async def test_qr_query(self, code_value, override_config=None, param_name=''):
+        config = validate(override_config) if override_config is not None else self.config
+        profile = active_profile(config)
+        upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
+        return await asyncio.to_thread(
+            query_code_for_test,
+            code_value,
+            profile,
+            config['qr_api'],
+            upload_endpoint=upload_endpoint,
+            default_hospital_code=default_hospital_code,
+            querier=self.qr_querier,
+            param_name_override=param_name,
+        )
+
+    async def _run_qr_scan_once(self, jpeg_bytes, manual=False, native_qr=None):
+        config_snapshot = copy.deepcopy(self.config)
+        profile = active_profile(config_snapshot)
+        qr_config = config_snapshot['qr_api']
+        started = time.monotonic()
+        base_timings = {}
+        if native_qr is not None:
+            codes = native_qr.get('codes') or []
+            base_timings = dict(native_qr.get('timings') or {})
+            decode_ms = float(base_timings.get('decode_ms', 0.0))
+            self.qr_engine = str(native_qr.get('engine') or 'rknn_zxing')
+        else:
+            try:
+                codes = await asyncio.to_thread(
+                    self.qr_decoder,
+                    jpeg_bytes,
+                    include_barcodes=bool(qr_config.get('include_barcodes', False)),
+                )
+            except RuntimeError as exc:
+                self.qr_polygons = []
+                if manual or self.phase != 'waiting_entry':
+                    self.phase = 'exception'
+                    self.reason = 'qr_decoder_unavailable' if 'qr_decoder_unavailable' in str(exc) else 'qr_api_failed'
+                return
+            decode_ms = round((time.monotonic() - started) * 1000.0, 2)
+            base_timings = {'decode_ms': decode_ms}
+            self.qr_engine = 'zbar_fallback'
+        if self.config.get('source_mode') != 'qr_api' or not self.config['enabled'] or self.phase == 'entering':
+            return
+        wake_id = int(native_qr.get('wake_id', 0) or 0) if native_qr is not None else 0
+        candidates = extract_candidates(codes, qr_config)
+        self.qr_polygons = [c['polygon'] for c in candidates if c.get('polygon')]
+        now = time.monotonic()
+        if not candidates:
+            if manual:
+                self.phase, self.reason = 'exception', 'qr_not_found'
+                return
+            if native_qr is not None:
+                if self.phase == 'starting':
+                    self.phase, self.reason = 'waiting_paper', ''
+                elif self.phase == 'complete':
+                    if self._qr_absent_since is None:
+                        self._qr_absent_since = now
+                    if now - self._qr_absent_since >= 0.5:
+                        self._qr_last_queried_code = ''
+                        self.scanned_code = ''
+                        self._qr_absent_since = None
+                return
+            if self.phase in ('complete', 'exception'):
+                if self._qr_absent_since is None:
+                    self._qr_absent_since = now
+                if now - self._qr_absent_since >= max(self.config['removal_seconds'], 0.8):
+                    self._qr_last_queried_code = ''
+                    self._qr_absent_since = None
+                    self.capture_id = ''
+                    self.scanned_code = ''
+                    self.fields = {}
+                    self.timings = {}
+                    self.missing_fields = []
+                    self.conflict_fields = []
+                    self.phase = 'waiting_paper'
+                    self.reason = ''
+            elif self.phase == 'starting':
+                self.phase, self.reason = 'waiting_paper', ''
+            return
+
+        self._qr_absent_since = None
+        cand_values = [c['value'] for c in candidates]
+        had_valid_result = (not manual) and self.phase in ('waiting_entry', 'complete') and bool(self.fields)
+        capped_candidates = candidates[:5]
+        if not manual:
+            if self.phase in ('waiting_entry', 'complete') and self.scanned_code in cand_values:
+                self._ack_qr_wake(wake_id)
+                return
+            query_candidates = []
+            cached_error = False
+            for cand in capped_candidates:
+                miss_kind = self._is_qr_code_cached_miss(cand['value'], now)
+                if miss_kind == 'error':
+                    cached_error = True
+                elif not miss_kind:
+                    query_candidates.append(cand)
+            if not query_candidates:
+                if not had_valid_result and self.phase != 'exception':
+                    self.scanned_code = capped_candidates[0]['value']
+                    self._qr_last_queried_code = capped_candidates[0]['value']
+                    self._qr_last_failed_at = now
+                    self.phase = 'exception'
+                    self.reason = 'qr_api_failed' if cached_error else 'qr_patient_not_found'
+                return
+        else:
+            query_candidates = capped_candidates
+
+        cid = f"qr-{int(time.time() * 1000)}-{query_candidates[0]['value'][:24]}"
+        if not had_valid_result:
+            self.capture_id = cid
+            self.phase = 'recognizing'
+            self.reason = ''
+            self.fields = {}
+            self.timings = {}
+            self.missing_fields = []
+            self.conflict_fields = []
+            self.history.record(cid, profile['id'], 'recognizing')
+
+        upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
+        last_error = ''
+        config_error = ''
+        failed_code = query_candidates[0]['value']
+        matched_candidate = None
+        matched_record = None
+        matched_meta = {}
+
+        async def _query_one(cand):
+            try:
+                record, meta = await asyncio.to_thread(
+                    self.qr_querier,
+                    cand['value'],
+                    qr_config,
+                    upload_endpoint=upload_endpoint,
+                    default_hospital_code=default_hospital_code,
+                )
+                return cand, record, meta, '', ''
+            except ValueError as exc:
+                return cand, None, {}, 'value', str(exc)
+            except RuntimeError as exc:
+                return cand, None, {}, 'runtime', str(exc)
+
+        if len(query_candidates) == 1:
+            cand, record, meta, err_kind, err_msg = await _query_one(query_candidates[0])
+            if err_kind == 'value':
+                config_error = err_msg
+                failed_code = cand['value']
+            elif err_kind == 'runtime':
+                last_error = err_msg
+                if not manual:
+                    self._cache_qr_miss(cand['value'], 'error', 2.0)
+            elif record is not None:
+                matched_candidate = cand
+                matched_record = record
+                matched_meta = meta
+            else:
+                if not manual:
+                    self._cache_qr_miss(cand['value'], 'not_found', 10.0)
+        else:
+            tasks = [asyncio.create_task(_query_one(c)) for c in query_candidates]
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    cand, record, meta, err_kind, err_msg = task.result()
+                    if err_kind == 'value' and not config_error:
+                        config_error = err_msg
+                        failed_code = cand['value']
+                    elif err_kind == 'runtime':
+                        last_error = err_msg
+                        if not manual:
+                            self._cache_qr_miss(cand['value'], 'error', 2.0)
+                    elif record is not None and matched_record is None:
+                        matched_candidate = cand
+                        matched_record = record
+                        matched_meta = meta
+                    elif record is None and not err_kind:
+                        if not manual:
+                            self._cache_qr_miss(cand['value'], 'not_found', 10.0)
+                if matched_record is not None:
+                    for leftover in pending:
+                        def _record_leftover(t):
+                            if t.cancelled() or t.exception() is not None:
+                                return
+                            c_item, rec, _m, e_kind, _e_msg = t.result()
+                            if not manual and rec is None:
+                                if not e_kind:
+                                    self._cache_qr_miss(c_item['value'], 'not_found', 10.0)
+                                elif e_kind == 'runtime':
+                                    self._cache_qr_miss(c_item['value'], 'error', 2.0)
+                        leftover.add_done_callback(_record_leftover)
+                    break
+
+        if config_error and matched_record is None:
+            if self.phase == 'entering' or (not had_valid_result and self.capture_id != cid):
+                return
+            if had_valid_result:
+                return
+            self.scanned_code = failed_code
+            self._qr_last_queried_code = failed_code
+            self._qr_last_failed_at = time.monotonic()
+            self.phase, self.reason = 'exception', config_error
+            self.timings = {'decode_ms': decode_ms, 'total_ms': round((time.monotonic() - started) * 1000.0, 2)}
+            self.history.record(cid, profile['id'], 'exception', {}, self.timings, self.reason)
+            return
+
+        if self.phase == 'entering' or self.config.get('source_mode') != 'qr_api' or not self.config['enabled']:
+            return
+        if not had_valid_result and self.capture_id != cid:
+            return
+        total_ms = round((time.monotonic() - started) * 1000.0, 2)
+        scan_total_ms = float(base_timings.get('total_ms', decode_ms))
+        if matched_record is not None and matched_candidate is not None:
+            fields, missing = map_record_to_fields(
+                matched_record, profile, qr_config, scanned_code=matched_candidate['value']
+            )
+            if had_valid_result and (not fields or missing):
+                return
+            self.capture_id = cid
+            self.scanned_code = matched_candidate['value']
+            self._qr_last_queried_code = matched_candidate['value']
+            if matched_candidate.get('polygon'):
+                self.qr_polygons = [matched_candidate['polygon']]
+            self.fields = fields
+            self.missing_fields = missing
+            self.conflict_fields = []
+            self.timings = {
+                **base_timings,
+                'decode_ms': decode_ms,
+                'query_ms': matched_meta.get('query_ms', 0.0),
+                'total_ms': round(scan_total_ms + total_ms, 2) if native_qr is not None else total_ms,
+            }
+            if fields and not missing:
+                self.phase, self.reason = 'waiting_entry', ''
+                self.ready_at = time.monotonic()
+                self._ack_qr_wake(wake_id)
+            else:
+                self.phase, self.reason = 'exception', 'field_validation_failed'
+            self.history.record(cid, profile['id'], self.phase, self.fields, self.timings, self.reason)
+        else:
+            if had_valid_result:
+                return
+            self.scanned_code = query_candidates[0]['value']
+            self._qr_last_queried_code = query_candidates[0]['value']
+            self._qr_last_failed_at = time.monotonic()
+            self.timings = {
+                **base_timings,
+                'decode_ms': decode_ms,
+                'total_ms': round(scan_total_ms + total_ms, 2) if native_qr is not None else total_ms,
+            }
+            self.phase = 'exception'
+            self.reason = 'qr_api_failed' if last_error else 'qr_patient_not_found'
+            self.history.record(cid, profile['id'], 'exception', {}, self.timings, self.reason)
+
+    def _maybe_schedule_qr_scan(self):
+        if self.config.get('source_mode', 'ocr') != 'qr_api' or not self.config['enabled']:
+            return
+        if not self.camera_ready or self.phase == 'entering':
+            return
+        if self._qr_task and not self._qr_task.done():
+            return
+        manual = self._qr_manual_pending
+        if self.config['mode'] == 'manual' and not manual:
+            return
+        now = time.monotonic()
+        if self.qr_decoder is decode_codes_from_jpeg:
+            native_qr_mode = self.live.get('reason') in ('qr_mode_live', 'qr_mode_sleep')
+            if manual and native_qr_mode:
+                self._qr_last_scan_at = now
+                self._qr_manual_pending = False
+                include_barcodes = bool(self.config.get('qr_api', {}).get('include_barcodes', False))
+                self._qr_task = asyncio.create_task(self._run_manual_native_qr(include_barcodes))
+                return
+            native_mtime, native_payload = self._read_fresh_native_qr(max_age=2.0)
+            if native_payload is not None:
+                if not manual:
+                    if native_mtime == self._qr_last_native_mtime:
+                        return
+                    if now - self._qr_last_scan_at < 0.06:
+                        return
+                self._qr_last_native_mtime = native_mtime
+                self._qr_last_scan_at = now
+                self._qr_manual_pending = False
+                self._qr_task = asyncio.create_task(
+                    self._run_qr_scan_once(None, manual=manual, native_qr=native_payload)
+                )
+                return
+            if native_qr_mode:
+                return
+        preview_path = self.run / 'preview.jpg'
+        try:
+            stat = preview_path.stat()
+        except OSError:
+            if manual:
+                self._qr_manual_pending = False
+                self.phase, self.reason = 'exception', 'camera_unavailable'
+            return
+        if time.time() - stat.st_mtime > 5:
+            if manual:
+                self._qr_manual_pending = False
+                self.phase, self.reason = 'exception', 'camera_unavailable'
+            return
+        if not manual:
+            if stat.st_mtime_ns == self._qr_last_mtime and now - self._qr_last_scan_at < 0.8:
+                return
+            if now - self._qr_last_scan_at < 0.35:
+                return
+        try:
+            jpeg_bytes = preview_path.read_bytes()
+        except OSError:
+            if manual:
+                self._qr_manual_pending = False
+                self.phase, self.reason = 'exception', 'camera_unavailable'
+            return
+        self._qr_last_mtime = stat.st_mtime_ns
+        self._qr_last_scan_at = now
+        self._qr_manual_pending = False
+        self._qr_task = asyncio.create_task(self._run_qr_scan_once(jpeg_bytes, manual=manual))
 
     def observe(self, native, live, result, now=None, camera_fresh=True):
         now = time.monotonic() if now is None else now
@@ -197,6 +755,16 @@ class IntakeController:
             self.phase = 'exception'
             self.reason = 'camera_unavailable'
             self.ready_at = float('inf')
+            return
+        if self.config.get('source_mode', 'ocr') == 'qr_api':
+            if self.phase in ('starting', 'disabled') or (self.phase == 'exception' and self.reason == 'camera_unavailable'):
+                self.phase = 'waiting_paper'
+                self.reason = 'press_enter_to_recognize' if self.config['mode'] == 'manual' else ''
+            elif self.phase == 'waiting_paper':
+                if self.config['mode'] == 'manual' and self.reason in ('', 'source_mode_changed'):
+                    self.reason = 'press_enter_to_recognize'
+                elif self.config['mode'] == 'auto' and self.reason == 'press_enter_to_recognize':
+                    self.reason = ''
             return
         if not live.get('paper_detected'):
             if self.absent_since is None: self.absent_since = now
@@ -314,8 +882,11 @@ class IntakeController:
         if (not self.config['enabled'] or not self.camera_ready or now - self.last_observed_at > .25 or
                 self.phase in ('entering', 'recognizing', 'starting', 'disabled')): return
         if self.phase == 'waiting_entry':
-            if (pressed_at < self.ready_at or self.absent_since is not None or
-                    not self.live.get('paper_detected') or now - self.last_observed_at > .25): return
+            is_qr = self.config.get('source_mode', 'ocr') == 'qr_api'
+            if pressed_at < self.ready_at or now - self.last_observed_at > .25:
+                return
+            if not is_qr and (self.absent_since is not None or not self.live.get('paper_detected')):
+                return
             blocker = self._usb_hid_blocker()
             if blocker:
                 self.reason = blocker
@@ -336,6 +907,11 @@ class IntakeController:
             self.phase, self.reason = 'entering', ''
             self.publish_control()
             self.entry_task = asyncio.create_task(self.fill(profile, values, self.capture_id, guard))
+        elif self.config['mode'] == 'manual' and self.config.get('source_mode', 'ocr') == 'qr_api':
+            if self.phase in ('waiting_paper', 'complete', 'exception'):
+                self._qr_manual_pending = True
+                self.phase, self.reason = 'recognizing', ''
+                self._maybe_schedule_qr_scan()
         elif self.config['mode'] == 'manual' and not self.capture_id:
             self.trigger += 1
             self._manual_requested_at = now
@@ -352,6 +928,15 @@ class IntakeController:
             if kind == 'condition':
                 if str(values.get(action['field'], '')) == str(action.get('equals', '')):
                     await execute(action['action'])
+            elif kind == 'gender_branch':
+                gender = normalize_gender(values.get(action['field'], ''))
+                steps = action.get('male_actions', []) if gender == 'male' else (
+                    action.get('female_actions', []) if gender == 'female' else []
+                )
+                for step in steps:
+                    await execute(step)
+                if 'delay_after_ms' not in action:
+                    return
             elif kind == 'input_field':
                 # Optional fields that OCR did not find are skipped, never replaced with invented values.
                 text = str(values.get(action['field'], ''))
@@ -410,6 +995,7 @@ class IntakeController:
                 try: fresh = time.time() - (self.run / 'live-detection.json').stat().st_mtime < 1.0
                 except OSError: fresh = False
                 self.observe(native, live, result, camera_fresh=fresh)
+                self._maybe_schedule_qr_scan()
                 self.publish_control()
                 atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
             except Exception as exc:
@@ -422,6 +1008,9 @@ class IntakeController:
         if self.entry_task and not self.entry_task.done():
             # An orderly service shutdown waits for the current filling; no automatic replay on restart.
             await self.entry_task
+        if self._qr_task and not self._qr_task.done():
+            self._qr_task.cancel()
+            await asyncio.gather(self._qr_task, return_exceptions=True)
         if self.loop_task:
             self.loop_task.cancel()
             await asyncio.gather(self.loop_task, return_exceptions=True)

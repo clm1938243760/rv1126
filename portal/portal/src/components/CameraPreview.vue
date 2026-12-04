@@ -7,9 +7,10 @@
         <div class="preview-raw" :style="mediaStyle">
           <video ref="video" autoplay muted playsinline @loadedmetadata="metadata" @playing="playing = true" />
           <svg v-if="enabled" :viewBox="`0 0 ${live.frame_size?.width || 3840} ${live.frame_size?.height || 2160}`" aria-label="纸张、识别区域和 OCR 边框">
-            <polygon v-if="live.paper_detected && live.paper_corners?.length === 4" :points="points(live.paper_corners)" fill="none" stroke="#00ebd5" stroke-width="9" />
-            <polygon v-if="live.capture_roi?.length === 4" :points="points(live.capture_roi)" fill="none" stroke="#ffd166" stroke-width="8" stroke-dasharray="24 14" />
-            <polygon v-for="(polygon, i) in live.ocr_polygons || []" :key="i" :points="points(polygon)" fill="none" stroke="#ff72d2" stroke-width="5" />
+            <polygon v-if="live.source_mode !== 'qr_api' && live.paper_detected && live.paper_corners?.length === 4" :points="points(live.paper_corners)" fill="none" stroke="#00ebd5" stroke-width="9" />
+            <polygon v-if="live.source_mode !== 'qr_api' && live.capture_roi?.length === 4" :points="points(live.capture_roi)" fill="none" stroke="#ffd166" stroke-width="8" stroke-dasharray="24 14" />
+            <polygon v-for="(polygon, i) in (live.source_mode !== 'qr_api' ? (live.ocr_polygons || []) : [])" :key="'ocr-' + i" :points="points(polygon)" fill="none" stroke="#ff72d2" stroke-width="5" />
+            <polygon v-for="(polygon, i) in live.qr_polygons || []" :key="'qr-' + i" :points="points(polygon)" fill="none" stroke="#22c55e" stroke-width="9" />
           </svg>
         </div>
       </div>

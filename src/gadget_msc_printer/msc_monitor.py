@@ -126,9 +126,16 @@ class MscMonitor:
             if loop:
                 subprocess.run(["losetup", "-d", loop], check=False)
             extracted_mtime = self._image_mtime()
+            self._wait_before_rebind()
             self._attach_backing_file()
             self._bind_gadget(udc)
         return extracted_mtime
+
+    def _wait_before_rebind(self) -> None:
+        delay = max(0.0, float(self.config.rebind_delay_seconds))
+        if delay > 0:
+            LOGGER.info("msc waiting %.2fs before rebinding UDC", delay)
+            time.sleep(delay)
 
     def _copy_new_files(self) -> int:
         files = [(source, self._file_info(source)) for source in sorted(self._iter_files())]

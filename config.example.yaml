@@ -82,6 +82,7 @@ msc:
   state_dir: /var/lib/gadget-msc-printer/state/msc
   stable_seconds: 0.5
   quiet_seconds: 1.0
+  rebind_delay_seconds: 5.0
   copy_recursive: true
   ignore_names:
     - System Volume Information

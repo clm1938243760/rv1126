@@ -219,7 +219,7 @@
             <el-input v-model.trim="regForm.name" maxlength="128" placeholder="DESKTOP-FL4O4DI" />
           </el-form-item>
           <el-form-item label="客户端版本（clientVersion）">
-            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.1.0" />
+            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.2.0" />
           </el-form-item>
 
           <el-form-item
@@ -381,12 +381,12 @@ const boardDefaults = reactive({
   name: "",
   ip: "",
   mac_id: "",
-  client_version: "1.1.0"
+  client_version: "1.2.0"
 });
 const regForm = reactive({
   endpoint: "http://192.168.112.139:9081/api/client/saveTerminalConfig",
   name: "",
-  client_version: "1.1.0",
+  client_version: "1.2.0",
   hospital_code: "",
   hospital_area_code: "",
   dept_code: "",

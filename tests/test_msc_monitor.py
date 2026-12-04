@@ -67,6 +67,32 @@ class MscMonitorTests(unittest.TestCase):
         self.assertEqual(self.file_attr.read_text(encoding="utf-8").strip(), str(self.image))
         self.assertEqual(self.udc_attr.read_text(encoding="utf-8").strip(), "fcc00000.usb")
 
+    def test_extract_cycle_waits_rebind_delay_before_returning_disk(self) -> None:
+        events: list[tuple[str, object]] = []
+
+        def record_sleep(seconds: float) -> None:
+            events.append(("sleep", seconds))
+
+        self.assertEqual(self.monitor.config.rebind_delay_seconds, 5.0)
+        with (
+            patch.object(self.monitor, "_unbind_gadget", side_effect=lambda: (events.append(("unbind", None)), "fcc00000.usb")[1]),
+            patch.object(self.monitor, "_detach_backing_file", side_effect=lambda: events.append(("detach", None))),
+            patch.object(self.monitor, "_losetup", side_effect=lambda read_only=True: (events.append(("losetup", read_only)), "/dev/loop0")[1]),
+            patch.object(self.monitor, "_mount_loop", side_effect=lambda loop, read_only=True: events.append(("mount", loop))),
+            patch.object(self.monitor, "_copy_new_files", side_effect=lambda: (events.append(("copy", None)), 1)[1]),
+            patch.object(self.monitor, "_umount", side_effect=lambda: events.append(("umount", None))),
+            patch("gadget_msc_printer.msc_monitor.subprocess.run", side_effect=lambda *a, **kw: events.append(("losetup_detach", a[0]))),
+            patch("gadget_msc_printer.msc_monitor.time.sleep", side_effect=record_sleep),
+            patch.object(self.monitor, "_attach_backing_file", side_effect=lambda: events.append(("attach", None))),
+            patch.object(self.monitor, "_bind_gadget", side_effect=lambda udc: events.append(("bind", udc))),
+        ):
+            self.monitor._extract_cycle_locked()
+
+        sleep_idx = events.index(("sleep", 5.0))
+        self.assertLess(events.index(("umount", None)), sleep_idx)
+        self.assertLess(sleep_idx, events.index(("attach", None)))
+        self.assertLess(events.index(("attach", None)), events.index(("bind", "fcc00000.usb")))
+
     def test_disabling_deduplication_does_not_replay_existing_files(self) -> None:
         self.monitor.mount_dir.mkdir(parents=True)
         self.monitor.output_dir.mkdir(parents=True)

@@ -124,6 +124,28 @@ if(RV1126B_FEC)
   target_compile_definitions(rk3568_native_pipeline_service PRIVATE RV1126B_FEC=1)
   target_link_libraries(rk3568_native_pipeline_service PRIVATE rv1126b_fec)
 endif()
+
+option(RV1126B_QR_SCANNER "Enable RKNN + ZXing-C++ 4K QR scanner" ON)
+if(RV1126B_QR_SCANNER)
+  set(ZXING_INCLUDE_DIR "/usr/include" CACHE PATH "ZXing headers root")
+  set(ZXING_LIBRARY "ZXing" CACHE FILEPATH "ZXing runtime library")
+  add_library(rv1126b_qr_detector STATIC src/qr_detector_rknn.cc)
+  target_include_directories(rv1126b_qr_detector PUBLIC include PRIVATE ${RKNN_INCLUDE_DIR})
+  target_link_libraries(rv1126b_qr_detector PUBLIC ${OpenCV_LIBS} PRIVATE ${RKNN_LIBRARY})
+
+  add_library(rv1126b_qr_scanner STATIC src/qr_scanner.cc)
+  target_compile_features(rv1126b_qr_scanner PUBLIC cxx_std_17)
+  target_include_directories(rv1126b_qr_scanner PUBLIC include PRIVATE ${ZXING_INCLUDE_DIR})
+  target_link_libraries(rv1126b_qr_scanner PUBLIC rv1126b_qr_detector rk3568_camera_io ${OpenCV_LIBS} PRIVATE ${ZXING_LIBRARY} ${CMAKE_DL_LIBS})
+
+  target_compile_definitions(rk3568_native_pipeline_service PRIVATE RV1126B_QR_SCANNER=1)
+  target_link_libraries(rk3568_native_pipeline_service PRIVATE rv1126b_qr_scanner)
+
+  add_executable(rv1126b_qr_scan_probe src/qr_scan_probe.cc)
+  target_compile_features(rv1126b_qr_scan_probe PRIVATE cxx_std_17)
+  target_link_libraries(rv1126b_qr_scan_probe PRIVATE rv1126b_qr_scanner)
+  install(TARGETS rv1126b_qr_scan_probe RUNTIME DESTINATION bin)
+endif()
 target_link_libraries(rk3568_native_pipeline_service PRIVATE
     rk3568_camera_io rk3568_docaligner rk3568_pipeline_core rk3568_ppocr
     ${TURBOJPEG_LIBRARY})

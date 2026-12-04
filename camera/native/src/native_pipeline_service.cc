@@ -12,6 +12,9 @@
 #ifdef RV1126B_FEC
 #include "fec_document_warp.h"
 #endif
+#ifdef RV1126B_QR_SCANNER
+#include "qr_scanner.h"
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -79,7 +82,10 @@ void ReloadCaptureEnvironment() {
             key == "OCR_REGION_BOTTOM" || key == "OCR_DOCUMENT_LONG_SIDE" ||
             key == "OCR_REGION_LEFT" || key == "OCR_REGION_RIGHT" ||
             key == "RECOGNITION_ENABLED" || key == "RECOGNITION_MANUAL" ||
-            key == "MANUAL_TRIGGER" || key == "PAPER_REMOVAL_MS" || key == "CANCEL_GENERATION") {
+            key == "MANUAL_TRIGGER" || key == "PAPER_REMOVAL_MS" || key == "CANCEL_GENERATION" ||
+            key == "QR_SCAN_ENABLED" || key == "QR_INCLUDE_BARCODES" ||
+            key == "QR_SCAN_ONCE_TRIGGER" || key == "QR_ACCEPTED_WAKE" ||
+            key == "QR_FILLING" || key == "QR_STATIC_TIMEOUT_MS") {
             const std::string value = line.substr(equals + 1);
             setenv(key.c_str(), value.c_str(), 1);
         }
@@ -591,6 +597,153 @@ std::string CompletionPayload(const std::string& stage, const std::string& reaso
     return output.str();
 }
 
+std::string DirName(const std::string& path) {
+    const auto slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+
+#ifdef RV1126B_QR_SCANNER
+class QrMotionDetector {
+public:
+    static constexpr int kGridW = 64;
+    static constexpr int kGridH = 36;
+    static constexpr int kCells = kGridW * kGridH;
+
+    explicit QrMotionDetector(int interval_ms = 120,
+                              int pixel_diff_threshold = 16,
+                              float area_ratio_threshold = 0.025F)
+        : interval_ns_(static_cast<std::uint64_t>(interval_ms) * 1000000ULL),
+          pixel_diff_threshold_(pixel_diff_threshold),
+          changed_cells_threshold_(std::max(1, static_cast<int>(std::round(kCells * area_ratio_threshold)))) {}
+
+    void Reset() {
+        has_prev_ = false;
+        last_check_ns_ = 0;
+        last_ratio_ = 0.0F;
+    }
+
+    // Returns true if a new motion check was performed; sets motion_detected accordingly.
+    bool Check(const rk3568_camera::Nv12Frame& frame, std::uint64_t now_ns, bool* motion_detected) {
+        *motion_detected = false;
+        if (!frame.valid || frame.virtual_address == nullptr || frame.width < kGridW || frame.height < kGridH) {
+            return false;
+        }
+        if (last_check_ns_ != 0 && now_ns - last_check_ns_ < interval_ns_) {
+            return false;
+        }
+        last_check_ns_ = now_ns;
+        const int stride = frame.width_stride > 0 ? frame.width_stride : frame.width;
+        const unsigned char* y_plane = frame.virtual_address;
+
+        int sum = 0;
+        for (int gy = 0; gy < kGridH; ++gy) {
+            const int cy = (gy * frame.height) / kGridH + (frame.height / (2 * kGridH));
+            const int y0 = std::max(0, std::min(frame.height - 7, cy - 3));
+            const unsigned char* r0 = y_plane + static_cast<std::size_t>(y0) * stride;
+            const unsigned char* r1 = y_plane + static_cast<std::size_t>(y0 + 2) * stride;
+            const unsigned char* r2 = y_plane + static_cast<std::size_t>(y0 + 4) * stride;
+            const unsigned char* r3 = y_plane + static_cast<std::size_t>(y0 + 6) * stride;
+            for (int gx = 0; gx < kGridW; ++gx) {
+                const int cx = (gx * frame.width) / kGridW + (frame.width / (2 * kGridW));
+                const int x0 = std::max(0, std::min(frame.width - 7, cx - 3));
+                // 4x4 strided-by-2 spatial average over an 8x8 patch suppresses raw 4K NV12 sensor noise.
+                const int patch =
+                    static_cast<int>(r0[x0]) + r0[x0 + 2] + r0[x0 + 4] + r0[x0 + 6] +
+                    static_cast<int>(r1[x0]) + r1[x0 + 2] + r1[x0 + 4] + r1[x0 + 6] +
+                    static_cast<int>(r2[x0]) + r2[x0 + 2] + r2[x0 + 4] + r2[x0 + 6] +
+                    static_cast<int>(r3[x0]) + r3[x0 + 2] + r3[x0 + 4] + r3[x0 + 6];
+                const int val = (patch + 8) >> 4;
+                cur_[gy * kGridW + gx] = val;
+                sum += val;
+            }
+        }
+        const int mean = sum / kCells;
+        for (int i = 0; i < kCells; ++i) {
+            cur_[i] -= mean;  // Zero-mean luminance to reject global brightness / AE drift.
+        }
+
+        if (!has_prev_) {
+            std::memcpy(prev_, cur_, sizeof(cur_));
+            has_prev_ = true;
+            last_ratio_ = 0.0F;
+            return true;
+        }
+
+        int changed = 0;
+        for (int i = 0; i < kCells; ++i) {
+            if (std::abs(cur_[i] - prev_[i]) > pixel_diff_threshold_) {
+                ++changed;
+            }
+        }
+        std::memcpy(prev_, cur_, sizeof(cur_));
+        last_ratio_ = static_cast<float>(changed) / static_cast<float>(kCells);
+        *motion_detected = (changed >= changed_cells_threshold_);
+        return true;
+    }
+
+    float last_ratio() const { return last_ratio_; }
+
+private:
+    std::uint64_t interval_ns_ = 120000000ULL;
+    int pixel_diff_threshold_ = 16;
+    int changed_cells_threshold_ = 58;
+    std::uint64_t last_check_ns_ = 0;
+    bool has_prev_ = false;
+    float last_ratio_ = 0.0F;
+    int cur_[kCells] = {};
+    int prev_[kCells] = {};
+};
+
+std::string QrPayload(const rk3568_camera::QrScanResult& scan,
+                      unsigned int sequence,
+                      int trigger,
+                      int wake_id,
+                      bool awake,
+                      int frame_width,
+                      int frame_height,
+                      bool include_barcodes) {
+    std::ostringstream output;
+    output << std::fixed << std::setprecision(3);
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    output << "{\"ok\":true,\"engine\":\"rknn_zxing\",\"sequence\":" << sequence
+           << ",\"trigger\":" << trigger
+           << ",\"wake_id\":" << wake_id
+           << ",\"awake\":" << (awake ? "true" : "false")
+           << ",\"timestamp_ms\":" << now_ms
+           << ",\"include_barcodes\":" << (include_barcodes ? "true" : "false")
+           << ",\"frame_size\":{\"width\":" << frame_width << ",\"height\":" << frame_height << "}"
+           << ",\"boxes\":[";
+    for (std::size_t i = 0; i < scan.boxes.size(); ++i) {
+        if (i > 0) output << ',';
+        const auto& b = scan.boxes[i];
+        output << "{\"x1\":" << b.x1 << ",\"y1\":" << b.y1
+               << ",\"x2\":" << b.x2 << ",\"y2\":" << b.y2
+               << ",\"score\":" << b.score << '}';
+    }
+    output << "],\"codes\":[";
+    for (std::size_t i = 0; i < scan.codes.size(); ++i) {
+        if (i > 0) output << ',';
+        const auto& c = scan.codes[i];
+        output << "{\"type\":\"" << JsonEscape(c.type)
+               << "\",\"text\":\"" << JsonEscape(c.text)
+               << "\",\"score\":" << c.det_score
+               << ",\"source\":\"" << JsonEscape(c.source)
+               << "\",\"polygon\":[";
+        for (std::size_t j = 0; j < c.polygon.size(); ++j) {
+            if (j > 0) output << ',';
+            output << '[' << c.polygon[j].x << ',' << c.polygon[j].y << ']';
+        }
+        output << "]}";
+    }
+    output << "],\"timings\":{\"rga_ms\":" << scan.rga_ms
+           << ",\"npu_ms\":" << scan.npu_ms
+           << ",\"decode_ms\":" << scan.decode_ms
+           << ",\"total_ms\":" << scan.total_ms << "}}";
+    return output.str();
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -624,6 +777,36 @@ int main(int argc, char** argv) {
             argv[1], 0.5F, rk3568_camera::DocAlignerInputMode::kUint8);
         rk3568_camera::PpOcrEngine ocr(argv[2], argv[3]);
         rk3568_camera::RgaPreprocessor rga;
+#ifdef RV1126B_QR_SCANNER
+        const char* qr_model_env = std::getenv("QR_DET_MODEL");
+        std::string qr_model_path;
+        if (qr_model_env && *qr_model_env) {
+            qr_model_path = std::string(qr_model_env);
+        } else {
+            const std::string i8_path = DirName(argv[1]) + "/qrdet-rv1126b-i8.rknn";
+            const std::string fp16_path = DirName(argv[1]) + "/qrdet-rv1126b-fp16.rknn";
+            qr_model_path = std::ifstream(i8_path).good() ? i8_path : fp16_path;
+        }
+        const char* native_qr_env = std::getenv("NATIVE_QR_FILE");
+        const std::string native_qr_path =
+            (native_qr_env && *native_qr_env)
+                ? std::string(native_qr_env)
+                : (DirName(status_path) + "/native-qr.json");
+        const int qr_scan_interval_ms = EnvironmentInteger("QR_SCAN_INTERVAL_MS", 80, 20, 2000);
+        std::unique_ptr<rk3568_camera::QrScanner> qr_scanner;
+        bool qr_scanner_attempted = false;
+        QrMotionDetector qr_motion(120, 16, 0.025F);
+        bool qr_was_enabled = false;
+        bool qr_motion_awake = false;
+        bool last_qr_live_awake = false;
+        int qr_wake_id = 0;
+        std::uint64_t qr_last_motion_ns = 0;
+        std::uint64_t qr_rearm_after_ns = 0;
+        std::uint64_t last_qr_scan_ns = 0;
+        std::uint64_t last_qr_live_ns = 0;
+        unsigned int qr_scan_rounds = 0;
+        int last_qr_once_trigger = EnvironmentInteger("QR_SCAN_ONCE_TRIGGER", 0, 0, 1000000000);
+#endif
 #ifdef RV1126B_FEC
         std::unique_ptr<rk3568_camera::FecDocumentWarp> fec_warp;
         const char* warp_backend=std::getenv("DOCUMENT_WARP_BACKEND");
@@ -662,6 +845,27 @@ int main(int argc, char** argv) {
             ReloadCaptureEnvironment();
             const bool recognition_enabled = EnvironmentInteger("RECOGNITION_ENABLED", 1, 0, 1) != 0;
             const bool manual_mode = EnvironmentInteger("RECOGNITION_MANUAL", 0, 0, 1) != 0;
+#ifdef RV1126B_QR_SCANNER
+            const bool qr_scan_enabled = EnvironmentInteger("QR_SCAN_ENABLED", 0, 0, 1) != 0;
+            const bool qr_filling = EnvironmentInteger("QR_FILLING", 0, 0, 1) != 0;
+            const bool qr_include_barcodes = EnvironmentInteger("QR_INCLUDE_BARCODES", 0, 0, 1) != 0;
+            const int qr_once_trigger = EnvironmentInteger("QR_SCAN_ONCE_TRIGGER", 0, 0, 1000000000);
+            const int qr_accepted_wake = EnvironmentInteger("QR_ACCEPTED_WAKE", 0, 0, 1000000000);
+            const int qr_static_timeout_ms = EnvironmentInteger("QR_STATIC_TIMEOUT_MS", 1200, 300, 10000);
+            const bool qr_once_requested = qr_once_trigger != last_qr_once_trigger;
+            if (qr_scan_enabled && !qr_was_enabled) {
+                qr_motion_awake = false;
+                qr_motion.Reset();
+                qr_last_motion_ns = 0;
+                qr_rearm_after_ns = 0;
+                if (qr_scanner) qr_scanner->ResetCooldowns();
+            } else if (!qr_scan_enabled && qr_was_enabled) {
+                qr_motion_awake = false;
+                qr_motion.Reset();
+                qr_rearm_after_ns = 0;
+            }
+            qr_was_enabled = qr_scan_enabled;
+#endif
             const int cancel_generation = EnvironmentInteger("CANCEL_GENERATION", 0, 0, 1000000000);
             if (cancel_generation != last_cancel_generation) {
                 // A cancelled RKNN call may finish, but its capture id can no longer publish a result.
@@ -713,6 +917,126 @@ int main(int argc, char** argv) {
                 const bool stale_frame = frame.monotonic_timestamp && now_ns > frame.timestamp_ns &&
                                          now_ns - frame.timestamp_ns > 200000000ULL;
                 if (frame.valid && !stale_frame) preview.Offer(frame, rga);
+#ifdef RV1126B_QR_SCANNER
+                if (frame.valid && !stale_frame && (qr_scan_enabled || qr_filling || qr_once_requested)) {
+                    if (qr_filling && !qr_once_requested) {
+                        const bool qr_state_changed = last_qr_live_awake;
+                        qr_motion_awake = false;
+                        qr_motion.Reset();
+                        const char* live_detection_path = std::getenv("LIVE_DETECTION_FILE");
+                        if (live_detection_path && *live_detection_path &&
+                            (qr_state_changed || last_qr_live_ns == 0 || now_ns - last_qr_live_ns >= 250000000ULL)) {
+                            rk3568_camera::PaperDetection qr_live;
+                            qr_live.frame_width = frame.width;
+                            qr_live.frame_height = frame.height;
+                            qr_live.detected = false;
+                            AtomicWrite(live_detection_path,
+                                StagePayload("detecting", "qr_mode_sleep", frame.sequence, 0,
+                                             0.0, &qr_live, active_capture_id), 0600, false);
+                            last_qr_live_ns = now_ns;
+                            last_qr_live_awake = false;
+                        }
+                        capture.Requeue(frame);
+                        requeued = true;
+                        continue;
+                    }
+                    if (qr_scan_enabled) {
+                        if (qr_motion_awake && qr_wake_id > 0 && qr_accepted_wake == qr_wake_id) {
+                            // Immediately lock into sleep as soon as Python confirms accepted/same-code.
+                            qr_motion_awake = false;
+                            qr_rearm_after_ns = now_ns + 500000000ULL;
+                            qr_motion.Reset();
+                            std::cerr << "QR sleep (accepted wake=" << qr_wake_id << ")\n";
+                        }
+                        bool motion_now = false;
+                        if (qr_motion.Check(frame, now_ns, &motion_now)) {
+                            if (!qr_motion_awake) {
+                                if (motion_now && now_ns >= qr_rearm_after_ns) {
+                                    qr_motion_awake = true;
+                                    ++qr_wake_id;
+                                    qr_last_motion_ns = now_ns;
+                                    last_qr_scan_ns = 0;
+                                    if (qr_scanner) qr_scanner->ResetCooldowns();
+                                    std::cerr << "QR wake #" << qr_wake_id
+                                              << " (motion_ratio=" << qr_motion.last_ratio() << ")\n";
+                                }
+                            } else {
+                                if (motion_now) {
+                                    qr_last_motion_ns = now_ns;
+                                    if (qr_scanner) qr_scanner->ResetCooldowns();
+                                } else {
+                                    const std::uint64_t static_ms =
+                                        now_ns > qr_last_motion_ns ? (now_ns - qr_last_motion_ns) / 1000000ULL : 0ULL;
+                                    const bool static_timed_out =
+                                        static_ms >= static_cast<std::uint64_t>(qr_static_timeout_ms);
+                                    if (static_timed_out) {
+                                        qr_motion_awake = false;
+                                        std::cerr << "QR sleep (static_timeout=" << static_ms
+                                                  << "ms wake=" << qr_wake_id
+                                                  << " ratio=" << qr_motion.last_ratio() << ")\n";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const bool need_scan_now = qr_once_requested || qr_motion_awake;
+                    if (need_scan_now && !qr_scanner_attempted) {
+                        qr_scanner_attempted = true;
+                        if (access(qr_model_path.c_str(), R_OK) == 0) {
+                            try {
+                                qr_scanner.reset(new rk3568_camera::QrScanner(qr_model_path));
+                                std::cerr << "QR RKNN+ZXing scanner loaded: " << qr_model_path << "\n";
+                            } catch (const std::exception& exc) {
+                                std::cerr << "QR RKNN+ZXing scanner unavailable: " << exc.what() << "\n";
+                            }
+                        }
+                    }
+                    const char* live_detection_path = std::getenv("LIVE_DETECTION_FILE");
+                    const bool qr_live_state_changed = (qr_motion_awake != last_qr_live_awake);
+                    if (qr_scan_enabled && live_detection_path && *live_detection_path &&
+                        (qr_live_state_changed || last_qr_live_ns == 0 || now_ns - last_qr_live_ns >= 250000000ULL)) {
+                        rk3568_camera::PaperDetection qr_live;
+                        qr_live.frame_width = frame.width;
+                        qr_live.frame_height = frame.height;
+                        qr_live.detected = false;
+                        AtomicWrite(live_detection_path,
+                            StagePayload("detecting", qr_motion_awake ? "qr_mode_live" : "qr_mode_sleep",
+                                         frame.sequence, 0,
+                                         0.0, &qr_live, active_capture_id), 0600, false);
+                        last_qr_live_ns = now_ns;
+                        last_qr_live_awake = qr_motion_awake;
+                    }
+                    const bool interval_due =
+                        last_qr_scan_ns == 0 ||
+                        now_ns - last_qr_scan_ns >= static_cast<std::uint64_t>(qr_scan_interval_ms) * 1000000ULL;
+                    if (qr_scanner && (qr_once_requested || (qr_motion_awake && interval_due))) {
+                        ++qr_scan_rounds;
+                        const bool allow_full_fallback = qr_once_requested || (qr_scan_rounds % 5 == 0);
+                        // Only accumulate/enforce bad-box cooldown after the scene has settled
+                        // (>= 300ms after last motion) so motion blur during slip placement never
+                        // bans a real small QR for the rest of the 1.2s scan window.
+                        const std::uint64_t settle_ms =
+                            now_ns > qr_last_motion_ns ? (now_ns - qr_last_motion_ns) / 1000000ULL : 0ULL;
+                        const bool use_cooldown = !qr_once_requested && qr_motion_awake && settle_ms >= 300ULL;
+                        const auto scan = qr_scanner->ScanNv12(
+                            frame, rga, qr_include_barcodes, allow_full_fallback, use_cooldown);
+                        AtomicWrite(
+                            native_qr_path,
+                            QrPayload(scan, frame.sequence, qr_once_trigger, qr_wake_id, qr_motion_awake,
+                                      frame.width, frame.height, qr_include_barcodes),
+                            0600, false);
+                        last_qr_scan_ns = now_ns;
+                        if (qr_once_requested) last_qr_once_trigger = qr_once_trigger;
+                    } else if (qr_once_requested) {
+                        last_qr_once_trigger = qr_once_trigger;
+                    }
+                    if (qr_scan_enabled) {
+                        capture.Requeue(frame);
+                        requeued = true;
+                        continue;
+                    }
+                }
+#endif
                 if (!frame.valid || stale_frame || !cadence.Due(frame.timestamp_ns)) {
                     capture.Requeue(frame);
                     requeued = true;

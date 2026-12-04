@@ -56,8 +56,22 @@ def ensure_name_split_fields(payload):
 def defaults():
     return {
         'version': 2, 'schema_revision': 1, 'enabled': True, 'report_enabled': True, 'mode': 'auto',
+        'source_mode': 'ocr',
         'removal_seconds': 0.3, 'preview_enabled': True, 'preview_rotation': 90, 'display_rotation': 270,
         'active_profile': 'default',
+        'qr_api': {
+            'endpoint': '',
+            'method': 'GET',
+            'param_name': 'patientId',
+            'item_param_name': 'itemCodes',
+            'item_codes': '',
+            'hospital_code': '',
+            'timeout_seconds': 5.0,
+            'include_barcodes': False,
+            'url_param': '',
+            'code_regex': '',
+            'field_mapping': {},
+        },
         'hid': {'screen_width': 1920, 'screen_height': 1080, 'action_delay_ms': 150,
                 'start_delay_ms': 300, 'non_ascii_mode': 'alt_numpad_hex'},
         'profiles': [{
@@ -89,9 +103,9 @@ def validate_action(action, fields, hid, depth=0):
     if not isinstance(action, dict) or depth > 4:
         raise ValueError('录入动作或条件嵌套无效')
     kind = action.get('type')
-    if kind not in {'click', 'double_click', 'input_field', 'key', 'hotkey', 'wait', 'condition'}:
+    if kind not in {'click', 'double_click', 'input_field', 'key', 'hotkey', 'wait', 'condition', 'gender_branch'}:
         raise ValueError('不支持的录入动作')
-    if kind in {'input_field', 'condition'} and action.get('field') not in fields:
+    if kind in {'input_field', 'condition', 'gender_branch'} and action.get('field') not in fields:
         raise ValueError('动作引用了不存在或已停用的字段')
     if kind in {'click', 'double_click', 'input_field'}:
         number(action.get('x', 0), 'X', 0, hid['screen_width'] - 1, True)
@@ -104,6 +118,17 @@ def validate_action(action, fields, hid, depth=0):
     if kind == 'condition':
         if not isinstance(action.get('equals', ''), str): raise ValueError('条件取值必须为文字')
         validate_action(action.get('action'), fields, hid, depth + 1)
+    if kind == 'gender_branch':
+        if depth > 0:
+            raise ValueError('性别分支不支持嵌套')
+        for branch_key in ('male_actions', 'female_actions'):
+            branch = action.get(branch_key, [])
+            if not isinstance(branch, list) or len(branch) > 20:
+                raise ValueError('性别分支流程步骤无效')
+            for sub in branch:
+                if isinstance(sub, dict) and sub.get('type') == 'gender_branch':
+                    raise ValueError('性别分支不支持嵌套')
+                validate_action(sub, fields, hid, depth + 1)
     if kind in {'key', 'hotkey'}:
         from ..hid_runtime.hid_output import KEY as CHAR_KEYS, NAMED_KEY, MODIFIER
         key = str(action.get('key', '')).lower()
@@ -132,9 +157,47 @@ def validate(payload):
     for key in ('enabled', 'report_enabled', 'preview_enabled'):
         if type(value[key]) is not bool: raise ValueError('业务开关必须为布尔值')
     if value['mode'] not in ('auto', 'manual'): raise ValueError('识别模式无效')
+    if value['source_mode'] not in ('ocr', 'qr_api'): raise ValueError('信息获取方式无效')
     number(value['removal_seconds'], '移除确认时间', 0.1, 5)
     for key in ('preview_rotation', 'display_rotation'):
         if type(value[key]) is not int or value[key] not in (0, 90, 180, 270): raise ValueError('旋转角度无效')
+    qr_api = value['qr_api']
+    if not isinstance(qr_api, dict): raise ValueError('扫码查询配置无效')
+    default_qr = defaults()['qr_api']
+    if set(qr_api) - set(default_qr): raise ValueError('扫码查询存在未知配置项')
+    for key, fallback in default_qr.items():
+        qr_api.setdefault(key, copy.deepcopy(fallback))
+    for key in ('endpoint', 'param_name', 'item_param_name', 'item_codes', 'hospital_code', 'url_param', 'code_regex'):
+        if not isinstance(qr_api[key], str) or len(qr_api[key]) > 512:
+            raise ValueError('扫码查询文本配置无效')
+        qr_api[key] = qr_api[key].strip()
+    if qr_api['endpoint'] and not re.match(r'^https?://\S+$', qr_api['endpoint']):
+        raise ValueError('扫码查询接口地址必须以 http:// 或 https:// 开头')
+    if not qr_api['param_name']:
+        qr_api['param_name'] = 'patientId'
+    if not qr_api['item_param_name']:
+        qr_api['item_param_name'] = 'itemCodes'
+    qr_api['method'] = str(qr_api['method'] or 'GET').upper()
+    if qr_api['method'] not in ('GET', 'POST'):
+        raise ValueError('扫码查询请求方式仅支持 GET 或 POST')
+    number(qr_api['timeout_seconds'], '扫码查询超时时间', 1, 30)
+    if type(qr_api['include_barcodes']) is not bool:
+        raise ValueError('条形码开关必须为布尔值')
+    if qr_api['code_regex']:
+        try: re.compile(qr_api['code_regex'])
+        except re.error: raise ValueError('码值提取正则表达式无效')
+    mapping = qr_api['field_mapping']
+    if not isinstance(mapping, dict) or len(mapping) > 100:
+        raise ValueError('扫码字段映射配置无效')
+    normalized_mapping = {}
+    for map_key, map_val in mapping.items():
+        if not isinstance(map_key, str) or not KEY.fullmatch(map_key):
+            raise ValueError('扫码字段映射标识无效')
+        if not isinstance(map_val, str) or len(map_val.strip()) > 128:
+            raise ValueError('扫码接口字段路径无效')
+        if map_val.strip():
+            normalized_mapping[map_key] = map_val.strip()
+    qr_api['field_mapping'] = normalized_mapping
     hid = value['hid']
     if not isinstance(hid, dict): raise ValueError('HID 配置无效')
     for key, fallback in defaults()['hid'].items(): hid.setdefault(key, fallback)
@@ -218,7 +281,7 @@ class ConfigStore:
     def save(self, payload):
         value = validate(payload)
         previous = self.load()
-        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'hid', 'mode'))
+        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'hid', 'mode', 'source_mode', 'qr_api'))
         value['schema_revision'] = previous['schema_revision'] + int(changed)
         atomic_write_text(self.path, json.dumps(value, ensure_ascii=False, indent=2) + '\n', 0o600)
         return value

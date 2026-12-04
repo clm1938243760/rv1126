@@ -34,6 +34,11 @@ ERROR_TITLES = {
     'hid_KeyboardFeedbackError': '键盘反馈异常',
     'ocr_failed': '识别失败，请重新放纸',
     'no_ocr_text': '未识别到文字',
+    'qr_not_found': '未识别到二维码',
+    'qr_decoder_unavailable': '二维码解码库缺失',
+    'qr_api_not_configured': '未配置查询接口',
+    'qr_api_failed': '接口查询失败',
+    'qr_patient_not_found': '未查到患者信息',
 }
 CONFIRM_HINTS = {
     'usb_disconnected': '请连接电脑 USB 后再按键',
@@ -50,6 +55,22 @@ TOASTS = {
     'unmatched': ('未匹配申请单', '#f2ca79', '#2b2412', 'alert'),
     'failed': ('上传失败', '#ff919a', '#331d24', 'alert'),
 }
+QR_TOASTS = {
+    'scanning': ('正在扫码', '#87baff', '#132238', 'scan'),
+}
+
+
+def qr_notification(status, now):
+    if status.get('source_mode') != 'qr_api':
+        return ''
+    if not status.get('enabled', True):
+        return ''
+    phase = status.get('phase', 'starting')
+    if phase in ('disabled', 'entering'):
+        return ''
+    if phase == 'exception' and status.get('reason') == 'camera_unavailable':
+        return ''
+    return 'scanning' if status.get('qr_scanning') else ''
 
 
 @lru_cache(maxsize=64)
@@ -120,8 +141,13 @@ def render(status, size=(552, 368), field_page=0, now=None):
     title, accent, symbol, step = STATES.get(phase, STATES['starting'])
     reason = status.get('reason', '')
     confirming = phase == 'waiting_entry'
+    is_qr = status.get('source_mode') == 'qr_api'
     if phase == 'waiting_paper' and reason == 'press_enter_to_recognize':
-        title, symbol = '按键开始识别', 'confirm'
+        title, symbol = ('按键开始扫码' if is_qr else '按键开始识别'), 'confirm'
+    elif is_qr and phase == 'waiting_paper':
+        title, symbol = '等待扫描二维码', 'scan'
+    elif is_qr and phase == 'recognizing':
+        title = '扫码查询中'
     elif phase == 'exception':
         title = ERROR_TITLES.get(reason, title)
 
@@ -171,23 +197,44 @@ def render(status, size=(552, 368), field_page=0, now=None):
             line(label, margin+14, top+28, 22, '#abbcc7', label_width-9)
             line(value, divider+15, top+28, 32, '#f7fafc', right-divider-30, minimum=21, heavy=True)
 
-    toast = TOASTS.get(notification(status, time.time() if now is None else now))
+    current_time = time.time() if now is None else now
+    qr_toast = QR_TOASTS.get(qr_notification(status, current_time))
+    toast = TOASTS.get(notification(status, current_time))
     draw.line((margin, height-32, right, height-32), fill='#252d34')
-    line('聚垒科技', margin, height-17, 17, '#a7b6c0', 110, heavy=True)
-    if toast:
-        text, tint, panel, glyph = toast
-        left, top = max(margin+110, right-280), height-78
-        draw.rounded_rectangle((left, top, right, height-5), radius=12, fill=panel, outline=tint)
-        icon(draw, (left+32, top+36), glyph, tint, 12)
-        line(text, left+61, top+36, 30, tint, right-left-73, heavy=True)
+
+    def draw_toast(box_left, box_right, spec):
+        text, tint, panel, glyph = spec
+        top = height - 78
+        box_width = box_right - box_left
+        icon_offset = 24 if box_width < 180 else 32
+        text_offset = 46 if box_width < 180 else 61
+        right_pad = 8 if box_width < 180 else 12
+        draw.rounded_rectangle((box_left, top, box_right, height-5), radius=12, fill=panel, outline=tint)
+        icon(draw, (box_left+icon_offset, top+36), glyph, tint, 11 if box_width < 180 else 12)
+        line(text, box_left+text_offset, top+36, 30, tint, max(24, box_width-text_offset-right_pad), heavy=True)
+
+    gap = 12 if width >= 480 else 10
+    usable = right - margin
+    qr_right = margin
+    if qr_toast:
+        qr_width = min(220, (usable - gap) * 44 // 100) if toast else min(220, max(120, usable - 150))
+        qr_right = margin + qr_width
+        draw_toast(margin, qr_right, qr_toast)
     else:
-        line(status.get('ip_address') or '未联网', right, height-17, 17, '#a7b6c0', width//2, align_right=True)
+        line('聚垒科技', margin, height-17, 17, '#a7b6c0', 110, heavy=True)
+
+    if toast:
+        toast_left = max(qr_right + gap, right - 280) if qr_toast else max(margin+110, right-280)
+        draw_toast(toast_left, right, toast)
+    else:
+        ip_width = max(80, right - qr_right - gap) if qr_toast else width//2
+        line(status.get('ip_address') or '未联网', right, height-17, 17, '#a7b6c0', ip_width, align_right=True)
     return image
 
 
-def frame_image(status, rotation=270, framebuffer_size=(368, 552), field_page=0):
+def frame_image(status, rotation=270, framebuffer_size=(368, 552), field_page=0, now=None):
     size = framebuffer_size[::-1] if rotation in (90, 270) else framebuffer_size
-    image = render(status, size, field_page)
+    image = render(status, size, field_page, now=now)
     return image.rotate(-rotation, expand=True) if rotation else image
 
 
@@ -213,13 +260,15 @@ def main():
         if (width, height, bpp) != (368, 552, 32) or channels != [(16, 8), (8, 8), (0, 8)]:
             raise RuntimeError('Expected 368x552 BGRA framebuffer')
         previous = None
+        previous_key = None
         next_ip = 0.0
         address = ''
         previous_confirmation = None
         page_started = time.monotonic()
         while True:
             status = read_json(RUN / 'status.json', {})
-            if time.time() - status.get('updated_at', 0) > 4:
+            now = time.time()
+            if now - status.get('updated_at', 0) > 4:
                 status = dict(status, phase='exception', reason='camera_unavailable')
             if time.monotonic() >= next_ip:
                 address = board_ip()
@@ -230,14 +279,29 @@ def main():
             if confirmation != previous_confirmation:
                 page_started = time.monotonic()
                 previous_confirmation = confirmation
-            image = frame_image(status, rotation, (width, height), int((time.monotonic() - page_started) // 4))
-            raw = image.convert('RGBA').tobytes('raw', 'BGRA')
-            if raw != previous:
-                for row in range(height):
-                    handle.seek((row + yo) * stride + xo * 4)
-                    handle.write(raw[row * width * 4:(row + 1) * width * 4])
-                previous = raw
-            time.sleep(.3)
+            field_page = int((time.monotonic() - page_started) // 4)
+            render_key = (
+                status.get('phase'),
+                status.get('reason'),
+                status.get('source_mode'),
+                bool(status.get('enabled', True)),
+                tuple(required_values(status)),
+                address,
+                rotation,
+                field_page,
+                notification(status, now),
+                qr_notification(status, now),
+            )
+            if render_key != previous_key:
+                image = frame_image(status, rotation, (width, height), field_page, now=now)
+                raw = image.convert('RGBA').tobytes('raw', 'BGRA')
+                if raw != previous:
+                    for row in range(height):
+                        handle.seek((row + yo) * stride + xo * 4)
+                        handle.write(raw[row * width * 4:(row + 1) * width * 4])
+                    previous = raw
+                previous_key = render_key
+            time.sleep(.1)
 
 
 if __name__ == '__main__': main()
