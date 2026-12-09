@@ -3,7 +3,14 @@ import unittest
 
 from PIL import Image
 from gadget_msc_printer.intake.report_activity import notification
-from gadget_msc_printer.intake.screen import frame_image, png_preview, qr_notification, render, required_values
+from gadget_msc_printer.intake.screen import (
+    frame_image,
+    png_preview,
+    qr_notification,
+    render,
+    required_values,
+    screen_guard_badge,
+)
 
 
 class ScreenTests(unittest.TestCase):
@@ -121,6 +128,38 @@ class ScreenTests(unittest.TestCase):
         # Portrait orientation also renders cleanly with a black gap between popups
         portrait = render(both_state, size=(368, 552), now=100)
         self.assertEqual(portrait.getpixel((164, 500)), (0, 0, 0))
+
+    def test_screen_guard_top_badge_and_alert_banner_coexist_with_qr_and_report_toasts(self):
+        base = {
+            **self.state(),
+            'source_mode': 'qr_api',
+            'qr_scanning': True,
+            'screen_guard_enabled': True,
+            'report': {'upload_enabled': True, 'activity': {'status': 'uploading', 'updated_at': 99}},
+        }
+        self.assertEqual(screen_guard_badge({**base, 'phase': 'waiting_paper', 'screen_guard_live': {'state': 'ready'}}), '')
+        ready_state = {**base, 'screen_guard_live': {'state': 'ready'}}
+        self.assertEqual(screen_guard_badge(ready_state), 'ready')
+        blocked_state = {**base, 'reason': 'screen_mismatch', 'screen_guard_live': {'state': 'mismatch'}}
+        self.assertEqual(screen_guard_badge(blocked_state), 'mismatch_blocked')
+        checking_state = {**base, 'reason': 'screen_checking', 'screen_guard_live': {'state': 'checking'}}
+        self.assertEqual(screen_guard_badge(checking_state), 'checking')
+
+        plain_img = render(base, now=100)
+        ready_img = render(ready_state, now=100)
+        blocked_img = render(blocked_state, now=100)
+        checking_img = render(checking_state, now=100)
+
+        # Top-right header area (y=10..36) shows the live screen-guard badge without touching bottom toasts (y=288..368).
+        self.assertNotEqual(plain_img.crop((340, 8, 530, 38)).tobytes(), ready_img.crop((340, 8, 530, 38)).tobytes())
+        self.assertEqual(plain_img.crop((0, 288, 552, 368)).tobytes(), ready_img.crop((0, 288, 552, 368)).tobytes())
+        self.assertEqual(plain_img.crop((0, 288, 552, 368)).tobytes(), blocked_img.crop((0, 288, 552, 368)).tobytes())
+
+        # Blocked state renders red alert banner in y=100..134 while preserving patient card area (y=148..270).
+        self.assertNotEqual(ready_img.crop((24, 100, 528, 134)).tobytes(), blocked_img.crop((24, 100, 528, 134)).tobytes())
+        self.assertEqual(ready_img.crop((24, 148, 528, 270)).tobytes(), blocked_img.crop((24, 148, 528, 270)).tobytes())
+        # Checking state renders distinct blue banner/title.
+        self.assertNotEqual(blocked_img.crop((24, 42, 528, 134)).tobytes(), checking_img.crop((24, 42, 528, 134)).tobytes())
 
 
 if __name__ == '__main__': unittest.main()

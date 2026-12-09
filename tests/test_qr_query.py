@@ -280,7 +280,7 @@ class QrControllerAndWebTests(unittest.IsolatedAsyncioTestCase):
                 cfg['source_mode'] = 'qr_api'
                 cfg['mode'] = 'auto'
                 cfg['removal_seconds'] = 0.1
-                cfg['profiles'][0]['actions'] = [{'type': 'input_field', 'field': 'patient_name', 'x': 100, 'y': 200}]
+                cfg['qr_profile']['actions'] = [{'type': 'input_field', 'field': 'patient_name', 'x': 100, 'y': 200}]
                 ctrl.save_config(cfg)
 
                 env_text = (ctrl.run / 'camera.env').read_text(encoding='utf-8')

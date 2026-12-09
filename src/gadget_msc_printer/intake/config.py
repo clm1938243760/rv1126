@@ -24,7 +24,10 @@ DEFAULT_NAME_SPLIT_FIELDS = (
 def ensure_name_split_fields(payload):
     if not isinstance(payload, dict):
         return payload
-    for profile in payload.get('profiles', []):
+    targets = list(payload.get('profiles', []))
+    if isinstance(payload.get('qr_profile'), dict):
+        targets.append(payload['qr_profile'])
+    for profile in targets:
         if not isinstance(profile, dict):
             continue
         fields = profile.get('fields', [])
@@ -71,6 +74,35 @@ def defaults():
             'url_param': '',
             'code_regex': '',
             'field_mapping': {},
+        },
+        'qr_profile': {
+            'id': 'qr',
+            'name': '扫码查单',
+            'fields': [
+                {'field_key': 'patient_name', 'label': '姓名', 'api_path': 'patientName',
+                 'enabled': True, 'required': True},
+                {'field_key': 'patient_id', 'label': '患者 ID', 'api_path': 'patientId',
+                 'enabled': True, 'required': True},
+                {'field_key': 'sex', 'label': '性别', 'api_path': 'sex',
+                 'enabled': True, 'required': False},
+            ],
+            'derived_fields': [copy.deepcopy(item) for item in DEFAULT_NAME_SPLIT_FIELDS],
+            'actions': [],
+        },
+        'screen_guard': {
+            'enabled': False,
+            'device': 'auto',
+            'mode': 'fullscreen',
+            'match_threshold': 0.82,
+            'search_margin_px': 20,
+            'window_verify_margin_px': 8,
+            'capture_width': 1920,
+            'capture_height': 1080,
+            'template_id': '',
+            'template_width': 1920,
+            'template_height': 1080,
+            'template_updated_at': 0,
+            'anchors': [],
         },
         'hid': {'screen_width': 1920, 'screen_height': 1080, 'action_delay_ms': 150,
                 'start_delay_ms': 300, 'non_ascii_mode': 'alt_numpad_hex'},
@@ -144,9 +176,13 @@ def validate_action(action, fields, hid, depth=0):
 def validate(payload):
     if not isinstance(payload, dict): raise ValueError('配置必须为对象')
     value = copy.deepcopy(payload)
+    has_explicit_qr_profile = 'qr_profile' in value
     allowed = set(defaults())
     if set(value) - allowed: raise ValueError('存在未知配置项')
-    for key, fallback in defaults().items(): value.setdefault(key, fallback)
+    for key, fallback in defaults().items():
+        if key == 'qr_profile' and not has_explicit_qr_profile:
+            continue
+        value.setdefault(key, copy.deepcopy(fallback))
     if type(value['version']) is not int or value['version'] not in (1, 2):
         raise ValueError('配置版本无效')
     number(value['schema_revision'], '规则版本', 1, 1000000000, True)
@@ -268,6 +304,141 @@ def validate(payload):
         if not isinstance(actions, list) or len(actions) > 100: raise ValueError('录入动作数量无效')
         for action in actions: validate_action(action, enabled, hid)
     if value['active_profile'] not in ids: raise ValueError('当前配置不存在')
+
+    # Migrate legacy configs without qr_profile from active OCR profile
+    if not has_explicit_qr_profile:
+        base_prof = next(p for p in profiles if p['id'] == value['active_profile'])
+        legacy_map = qr_api.get('field_mapping') or {}
+        migrated_fields = []
+        for f in base_prof.get('fields', []):
+            fk = f['field_key']
+            migrated_fields.append({
+                'field_key': fk,
+                'label': f.get('label', fk),
+                'api_path': str(legacy_map.get(fk) or ''),
+                'enabled': bool(f.get('enabled', True)),
+                'required': bool(f.get('required', False)),
+            })
+        value['qr_profile'] = {
+            'id': 'qr',
+            'name': '扫码查单',
+            'fields': migrated_fields,
+            'derived_fields': copy.deepcopy(base_prof.get('derived_fields', [])),
+            'actions': copy.deepcopy(base_prof.get('actions', [])),
+        }
+
+    qr_profile = value['qr_profile']
+    if not isinstance(qr_profile, dict):
+        raise ValueError('扫码字段与录入配置无效')
+    qr_profile['id'] = 'qr'
+    qr_profile['name'] = str(qr_profile.get('name') or '扫码查单').strip()[:80] or '扫码查单'
+    qr_fields = qr_profile.get('fields')
+    if not isinstance(qr_fields, list) or not 1 <= len(qr_fields) <= 100:
+        raise ValueError('扫码配置需要 1–100 个字段')
+    qr_keys, qr_enabled = set(), set()
+    for field in qr_fields:
+        if not isinstance(field, dict) or not KEY.fullmatch(str(field.get('field_key', ''))):
+            raise ValueError('扫码字段标识无效')
+        fk = field['field_key']
+        if fk in qr_keys:
+            raise ValueError('扫码字段标识重复')
+        qr_keys.add(fk)
+        if not isinstance(field.get('label'), str) or not 1 <= len(field['label']) <= 80:
+            raise ValueError('扫码字段名称无效')
+        api_path = field.get('api_path', '')
+        if not isinstance(api_path, str) or len(api_path.strip()) > 128:
+            raise ValueError('扫码接口字段路径无效')
+        field['api_path'] = api_path.strip()
+        for flag, fallback in (('enabled', True), ('required', False)):
+            field.setdefault(flag, fallback)
+            if type(field[flag]) is not bool:
+                raise ValueError('扫码字段开关无效')
+        if field['enabled']:
+            qr_enabled.add(fk)
+    if not qr_enabled:
+        raise ValueError('扫码配置至少启用一个字段')
+    qr_derived = qr_profile.setdefault('derived_fields', [])
+    if not isinstance(qr_derived, list) or len(qr_derived) > 100:
+        raise ValueError('扫码派生字段无效')
+    for item in qr_derived:
+        if not isinstance(item, dict) or not KEY.fullmatch(str(item.get('field_key', ''))):
+            raise ValueError('扫码派生字段标识无效')
+        if item['field_key'] in qr_keys:
+            raise ValueError('扫码派生字段标识重复')
+        if item.get('source') not in qr_enabled:
+            raise ValueError('扫码派生字段必须引用已启用的扫码字段或先前的派生字段')
+        if item.get('operation') not in ('copy', 'surname', 'given_name', 'year', 'month', 'day', 'uppercase', 'lowercase'):
+            raise ValueError('扫码派生方法无效')
+        for flag, fallback in (('enabled', True), ('required', False)):
+            item.setdefault(flag, fallback)
+            if type(item[flag]) is not bool:
+                raise ValueError('扫码派生字段开关无效')
+        if 'label' in item and (not isinstance(item['label'], str) or len(item['label']) > 80):
+            raise ValueError('扫码派生字段名称无效')
+        qr_keys.add(item['field_key'])
+        if item.get('enabled', True):
+            qr_enabled.add(item['field_key'])
+    qr_actions = qr_profile.setdefault('actions', [])
+    if not isinstance(qr_actions, list) or len(qr_actions) > 100:
+        raise ValueError('扫码录入动作数量无效')
+    for action in qr_actions:
+        validate_action(action, qr_enabled, hid)
+
+    # Validate shared screen_guard config
+    sg = value['screen_guard']
+    if not isinstance(sg, dict):
+        raise ValueError('屏幕画面门禁配置无效')
+    default_sg = defaults()['screen_guard']
+    if set(sg) - set(default_sg):
+        raise ValueError('屏幕画面门禁存在未知配置项')
+    for key, fallback in default_sg.items():
+        sg.setdefault(key, copy.deepcopy(fallback))
+    if type(sg['enabled']) is not bool:
+        raise ValueError('屏幕门禁开关必须为布尔值')
+    if not isinstance(sg['device'], str) or len(sg['device'].strip()) > 128:
+        raise ValueError('采集卡设备路径无效')
+    sg['device'] = sg['device'].strip() or 'auto'
+    if sg['mode'] not in ('fullscreen', 'window'):
+        raise ValueError('屏幕匹配模式仅支持 fullscreen 或 window')
+    number(sg['match_threshold'], '匹配阈值', 0.5, 0.99)
+    number(sg['search_margin_px'], '全屏搜索容差', 0, 200, True)
+    number(sg['window_verify_margin_px'], '窗口校验容差', 0, 100, True)
+    number(sg['capture_width'], '采集宽度', 320, 4096, True)
+    number(sg['capture_height'], '采集高度', 240, 2160, True)
+    if not isinstance(sg['template_id'], str) or len(sg['template_id']) > 128:
+        raise ValueError('模板标识无效')
+    number(sg['template_width'], '模板宽度', 320, 4096, True)
+    number(sg['template_height'], '模板高度', 240, 2160, True)
+    number(sg['template_updated_at'], '模板更新时间', 0, 10000000000, True)
+    anchors = sg['anchors']
+    if not isinstance(anchors, list) or len(anchors) > 8:
+        raise ValueError('屏幕锚点数量无效（最多 8 个）')
+    anchor_ids = set()
+    tw, th = sg['template_width'], sg['template_height']
+    for idx, anchor in enumerate(anchors):
+        if not isinstance(anchor, dict):
+            raise ValueError('屏幕锚点格式无效')
+        aid = str(anchor.get('id') or f'anchor_{idx + 1}').strip()
+        if not aid or len(aid) > 64 or aid in anchor_ids:
+            raise ValueError('屏幕锚点标识无效或重复')
+        anchor_ids.add(aid)
+        anchor['id'] = aid
+        label = str(anchor.get('label') or f'锚点 {idx + 1}').strip()
+        if len(label) > 80:
+            raise ValueError('屏幕锚点名称过长')
+        anchor['label'] = label
+        role = str(anchor.get('role') or 'verify').strip()
+        if role not in ('locator', 'verify'):
+            raise ValueError('屏幕锚点角色仅支持 locator 或 verify')
+        anchor['role'] = role
+        number(anchor.get('x', 0), '锚点 X', 0, tw - 8, True)
+        number(anchor.get('y', 0), '锚点 Y', 0, th - 8, True)
+        number(anchor.get('w', 0), '锚点宽度', 8, tw, True)
+        number(anchor.get('h', 0), '锚点高度', 8, th, True)
+        if anchor['x'] + anchor['w'] > tw or anchor['y'] + anchor['h'] > th:
+            raise ValueError('屏幕锚点超出模板画面边界')
+    if sg['enabled'] and not anchors:
+        raise ValueError('启用屏幕画面门禁前请至少框选 1 个锚点')
     return value
 
 
@@ -281,7 +452,7 @@ class ConfigStore:
     def save(self, payload):
         value = validate(payload)
         previous = self.load()
-        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'hid', 'mode', 'source_mode', 'qr_api'))
+        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'qr_profile', 'hid', 'mode', 'source_mode', 'qr_api', 'screen_guard'))
         value['schema_revision'] = previous['schema_revision'] + int(changed)
         atomic_write_text(self.path, json.dumps(value, ensure_ascii=False, indent=2) + '\n', 0o600)
         return value
@@ -289,6 +460,16 @@ class ConfigStore:
 
 def active_profile(config):
     return next(p for p in config['profiles'] if p['id'] == config['active_profile'])
+
+
+def active_qr_profile(config):
+    return config['qr_profile']
+
+
+def active_mode_profile(config):
+    if config.get('source_mode', 'ocr') == 'qr_api':
+        return active_qr_profile(config)
+    return active_profile(config)
 
 
 def report_enabled():

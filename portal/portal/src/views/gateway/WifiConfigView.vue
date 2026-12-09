@@ -1,9 +1,9 @@
 <template>
   <div class="page-shell network-page" v-loading="loading">
     <div class="page-heading">
-      <div>
+      <div class="title-with-tip">
         <h1>网络配置</h1>
-        <p>查看有线网络、连接 Wi-Fi，并配置本机维护热点。</p>
+        <HelpTip content="查看有线网络、连接 Wi-Fi，并配置本机维护热点。" />
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" @click="loadNetwork(true)">刷新状态</el-button>
@@ -21,9 +21,9 @@
 
     <section class="surface network-section wired-section">
       <div class="surface-heading network-section-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>有线网络</h2>
-          <span class="section-note">设备接入网口状态</span>
+          <HelpTip content="设备接入网口状态与有线 IP 配置。" />
         </div>
         <el-tag :type="wired.connected ? 'success' : 'info'" effect="light">
           {{ wired.connected ? "已连接" : "未连接" }}
@@ -39,7 +39,10 @@
       <div class="ipv4-config-panel">
         <div class="ipv4-config-heading">
           <div>
-            <h3>IPv4 地址配置</h3>
+            <div class="title-with-tip">
+              <h3>IPv4 地址配置</h3>
+              <HelpTip content="修改当前管理网卡后连接会短暂中断；固定 IP 生效后请使用新地址重新访问。" />
+            </div>
             <span>当前方式：{{ ipv4ModeLabel(wired.ipv4_mode) }}</span>
           </div>
           <div class="ipv4-heading-actions">
@@ -97,15 +100,14 @@
             保存并应用
           </el-button>
         </div>
-        <p class="ipv4-note">修改当前管理网卡后连接会短暂中断；固定 IP 生效后请使用新地址重新访问。</p>
       </div>
     </section>
 
     <section class="surface network-section wifi-section">
       <div class="surface-heading network-section-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>Wi-Fi 网络</h2>
-          <span class="section-note">有线可用时保持有线网络优先</span>
+          <HelpTip content="有线可用时保持有线网络优先。" />
         </div>
         <el-switch
           v-model="radioEnabled"
@@ -191,7 +193,10 @@
       <div class="ipv4-config-panel" :class="{ 'is-disabled': !wifi.connected }">
         <div class="ipv4-config-heading">
           <div>
-            <h3>Wi-Fi IPv4 地址配置</h3>
+            <div class="title-with-tip">
+              <h3>Wi-Fi IPv4 地址配置</h3>
+              <HelpTip content="此设置只修改当前连接的 Wi-Fi，维护热点地址仍保持 192.168.0.1。" />
+            </div>
             <span>{{ wifi.connected ? `当前方式：${ipv4ModeLabel(wifi.ipv4_mode)}` : "连接 Wi-Fi 后可设置" }}</span>
           </div>
           <div class="ipv4-heading-actions">
@@ -255,7 +260,6 @@
             保存并应用
           </el-button>
         </div>
-        <p class="ipv4-note">此设置只修改当前连接的 Wi-Fi，维护热点地址仍保持 192.168.0.1。</p>
       </div>
 
       <div class="nearby-heading">
@@ -317,9 +321,9 @@
 
     <section class="surface network-section hotspot-section">
       <div class="surface-heading network-section-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>维护热点</h2>
-          <span class="section-note">手机或笔记本可连接热点访问本机管理页面</span>
+          <HelpTip content="手机或笔记本可连接热点访问本机管理页面。" />
         </div>
         <div class="hotspot-heading-actions">
           <span class="hotspot-clients">已连接 {{ hotspot.clients || 0 }} 台</span>
@@ -376,6 +380,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { Delete, Link, MagicStick, Refresh, Search, SwitchButton } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 
 const formRef = ref();
 const hotspotFormRef = ref();

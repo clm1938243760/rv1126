@@ -38,8 +38,10 @@
 
     <section class="surface mode-row">
       <div class="mode-copy">
-        <h2>USB 工作模式</h2>
-        <p>{{ modeDescription }}</p>
+        <div class="title-with-tip">
+          <h2>USB 工作模式</h2>
+          <HelpTip :content="modeDescription" />
+        </div>
       </div>
       <el-button-group class="mode-switch">
         <el-button
@@ -117,7 +119,10 @@
 
       <section class="surface">
         <div class="surface-heading">
-          <h2>上传配置</h2>
+          <div class="title-with-tip">
+            <h2>上传配置</h2>
+            <HelpTip content="U 盘报告只处理新增或内容变更的文件，不会补传盘内未变动的旧文件；开启去重后，文件名和内容均相同才算重复。" />
+          </div>
         </div>
         <div class="form-grid five-columns">
           <el-form-item label="上传状态">
@@ -169,13 +174,6 @@
         <p class="section-note">
           实际上传地址：{{ endpointPreview || "请填写有效的 IP:端口" }}
         </p>
-        <p class="section-note">
-          {{
-            form.deduplicate
-              ? "U 盘报告只处理新增或内容变更的文件；文件名和内容均相同才算重复。"
-              : "U 盘报告仍只处理新增或内容变更的文件，不会补传盘内未变动的旧文件。"
-          }}
-        </p>
       </section>
     </el-form>
 
@@ -219,7 +217,7 @@
             <el-input v-model.trim="regForm.name" maxlength="128" placeholder="DESKTOP-FL4O4DI" />
           </el-form-item>
           <el-form-item label="客户端版本（clientVersion）">
-            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.2.0" />
+            <el-input v-model.trim="regForm.client_version" maxlength="128" placeholder="1.3.0" />
           </el-form-item>
 
           <el-form-item
@@ -303,6 +301,12 @@
             <el-input v-model.trim="regForm.remark" maxlength="500" placeholder="选填" />
           </el-form-item>
           <el-form-item label="注册成功后同步本机配置">
+            <template #label>
+              <span class="title-with-tip">
+                <span>注册成功后同步本机配置</span>
+                <HelpTip content="开启同步后，注册成功会自动把设备编码、院区/科室编码及服务端返回的医院编码写入本机配置，并在医生信息完整时自动刷新 ReportInfo.xml。" />
+              </span>
+            </template>
             <el-switch
               v-model="regForm.sync_local_config"
               inline-prompt
@@ -311,10 +315,6 @@
             />
           </el-form-item>
         </div>
-
-        <p class="section-note">
-          开启同步后，注册成功会自动把设备编码、院区/科室编码及服务端返回的医院编码写入本机配置，并在医生信息完整时自动刷新 ReportInfo.xml。
-        </p>
 
         <el-alert
           v-if="regResult.checked"
@@ -366,6 +366,7 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { DocumentChecked, Refresh, Upload } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 import { buildUploadEndpoint, endpointToHost } from "@/utils/endpoint";
 import { formatBytes } from "@/utils/format";
 
@@ -381,12 +382,12 @@ const boardDefaults = reactive({
   name: "",
   ip: "",
   mac_id: "",
-  client_version: "1.2.0"
+  client_version: "1.3.0"
 });
 const regForm = reactive({
   endpoint: "http://192.168.112.139:9081/api/client/saveTerminalConfig",
   name: "",
-  client_version: "1.2.0",
+  client_version: "1.3.0",
   hospital_code: "",
   hospital_area_code: "",
   dept_code: "",

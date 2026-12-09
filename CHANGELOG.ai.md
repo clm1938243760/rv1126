@@ -1,17 +1,18 @@
 # RV1126B Gateway Changelog (AI Context Specification)
 
-Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.2.1` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
+Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.3.0` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
 
 ## 0. Version Index
 
 | Tag | SemVer | Date | Commit | Parent Baseline | Primary Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v1.3.0` | `1.3.0` | `2026-12-09` | `v1.3.0` | `7218099` (`v1.2.1`) | HDMI capture-card Screen Guard (`fullscreen` / `window` + `libscreen_match.so`), on-board screen Plan A+B live probe & top-right pill, Web UI standardization (`ScreenWorkbench`, `KeyPicker`, `HelpTip`, dynamic open tabs, separated OCR/QR configs), `NumLock` Alt+Hex Chinese input fix |
 | `v1.2.1` | `1.2.1` | `2026-12-09` | `85cf3f9` | `c188348` (`v1.2`) | Zero-unplug read-only FAT12/16/32 MSC extraction (`fat_reader.py`), torn-write & payload completeness guards, `zero_unplug_readonly: true`, `rebind_delay_seconds: 0.0`, Web MSC mode switch |
 | `v1.2` | `1.2.0` | `2026-12-04` | `c188348` | `e16217b` (`v1.1`) | Native RKNN+RGA+ZXing QR scan-to-query mode, Web QR config UI, `gender_branch` HID flow, MSC 5s rebind delay, self-contained `libZXing.so.3` offline zip |
 | `v1.1` | `1.1.0` | `2026-12-03` | `e16217b` | `7c92cd0` (`v1.0`) | HTTP `202` audited/multi-application handling + `select-application`, `205` stop-retry, `IsDoctorSelect` XML/UI toggle, Web camera preview switch |
 | `v1.0` | `1.0.0` | `2026-12-02` | `7c92cd0` | `93e5be5` | Terminal binding & `deviceCode` sync, `hospitalCode` header, retry XML refresh, FibroScan `.fibx` PDF extraction, Wi-Fi/hotspot fixes, fixed surname/given_name derived fields, MSC 2-3s latency tuning |
 
-Remotes synced through `v1.2.1`:
+Remotes synced through `v1.3.0`:
 - `origin`: `https://github.com/clm1938243760/rv1126.git`
 - `gitlab`: `https://gitlab.dev.jvlei.com/chenliming/vision-box-rv1126b.git`
 
@@ -22,6 +23,33 @@ Version bump touchpoints (keep all synchronized on release):
 - `src/gadget_msc_printer/terminal_register.py` (`DEFAULT_CLIENT_VERSION`)
 - `portal/portal/src/views/gateway/ConfigView.vue` (`regForm.client_version` placeholder/defaults)
 - `tests/test_release_version.py` (`application_version()`)
+
+---
+
+## 0.4 Release `v1.3.0` (`1.3.0`, Tag `v1.3.0`, 2026-12-09)
+
+### Screen Guard & Capture Card (`screen_guard.py`, `screen_match_c.c`, `intake/web.py`, `intake/config.py`)
+- Added `src/gadget_msc_printer/intake/screen_guard.py` (`ScreenGuardManager`, `CaptureCardReader`, `match_screen_image`, `apply_action_offset`, `discover_capture_devices`, `resolve_capture_device`) and native C accelerator `camera/native/src/screen_match_c.c` (`camera/bin/libscreen_match.so`, built by `scripts/build_rv1126b_native.sh`) with pure-Python fallback.
+- MS2109 HDMI capture pipeline uses `1920x1080@20fps` MJPEG stream-copy to avoid tearing and keep CPU low, discarding ~1.2s cold-start blank sync frames automatically.
+- Supports two matching modes under `screen_guard` in `recognition.json`:
+  - `fullscreen`: Multi-ROI gray NCC + Sobel edge template matching.
+  - `window`: `locator` anchor search to compute `(dx, dy)` window displacement + `verify` anchor confirmation + `apply_action_offset()` shifting all HID click coordinates with screen-bounds enforcement (`screen_window_out_of_bounds`).
+- Added Web APIs in `src/gadget_msc_printer/intake/web.py`:
+  - `GET /api/recognition/screen-guard/devices`
+  - `GET /api/recognition/screen-guard/frame`
+  - `POST /api/recognition/screen-guard/capture-template`
+  - `GET /api/recognition/screen-guard/template`
+  - `POST /api/recognition/screen-guard/test`
+
+### On-Board Small Screen Plan A + B (`intake/controller.py`, `intake/screen.py`)
+- **Plan A (Press-Time Feedback & Block)**: `press()` guards against double-press (`_sg_checking`), flushes `reason="screen_checking"` immediately (blue `画面校验中`), and on failure renders red block titles + rounded hint banners for `screen_mismatch`, `screen_window_out_of_bounds`, `screen_capture_unavailable`, `screen_template_missing`, and `screen_anchors_empty`.
+- **Plan B (1s Live Background Probe & Top-Right Pill)**: `_maybe_schedule_screen_guard_probe()` runs at 1s intervals **only** during `waiting_entry` when `screen_guard.enabled=True` (zero CPU in standby), publishes `screen_guard_enabled` & `screen_guard_live` in `/run/rv1126b-gateway/status.json`, renders a top-right live pill (`● 画面就绪` / `● 校验中` / `● 非录入页` / `● 窗口超界` / `● 无采集信号` / `● 未配校验`) aligned with the 4-bar progress rail and left of `1 / 2` (avoiding collision with bottom-left `正在扫码` and bottom-right `报告上传`), and auto-clears red block states once the operator returns to the registration screen.
+
+### Web UI Standardization & HID Fixes
+- `portal/portal/src/layout/GatewayLayout.vue`, `assets/styles/gateway.scss`, and all gateway views: unified styling, dynamic top bar showing only opened tabs, and `<HelpTip />` (`components/HelpTip.vue`) hover tooltips.
+- `portal/portal/src/views/gateway/RecognitionView.vue` + `components/ScreenWorkbench.vue` + `components/KeyPicker.vue`: single left menu entry (`识别录入`) with top `OCR` / `扫码` switcher, separated OCR vs QR field/action configs, shared screen workbench (template capture, anchor drawing, relative-to-window picking + legacy absolute coordinates), and dropdown/key-capture `KeyPicker`.
+- `src/gadget_msc_printer/hid_runtime/hid_output.py` & `src/gadget_msc_printer/intake/hid.py`: added `KEY_NUMLOCK`, `_get_numlock()`, `_wait_numlock()`, `insert` & `f1`–`f12` in `NAMED_KEY`, and temporary `NumLock` enable/restore around `alt_numpad_hex` non-ASCII input so Chinese entry works even when host `NumLock` is off.
+- Tests: added `tests/test_screen_guard.py`; updated `tests/test_intake_screen.py`, `tests/test_intake_hid.py`, `tests/test_qr_query.py`, `tests/test_release_version.py`.
 
 ---
 
@@ -154,3 +182,4 @@ Aggregates commits `b5397ea`, `49ee2db`, `a75fe3b`, `aafc4e8`, `c20df77`, `fe993
 - **Offline Self-Containment**: Any new `.so` dependency added to `camera/native` binaries MUST either exist in the base RV1126B image or be bundled in `camera/bin/` with `RUNPATH=$ORIGIN` so offline upgrade ZIPs work without `apt`.
 - **Action Validation Safety**: `intake/config.py` intentionally disallows `input_literal`, `submit`, `save`, `wait_for_text`, and nested `gender_branch` actions.
 - **Untracked Local Artifacts**: `camera/bin/*`, `camera/models/*.rknn`, `third_party/*/bin/*`, `third_party/escapy-arm64-wheelhouse/*.whl`, `portal/portal/dist/`, and `output/*.zip` are gitignored; building a valid company update ZIP via `scripts/build_company_update_zip.py` requires all of them to be present locally.
+- **Standard Save / Release Workflow (`保存`)**: Whenever the user asks to save/release a version (`保存 vX.Y.Z`), always complete all four steps together: (1) bump version touchpoints & update both `CHANGELOG.md` and `CHANGELOG.ai.md`, (2) commit locally on `main` and create tag `vX.Y.Z`, (3) push `main` and `vX.Y.Z` to `gitlab` (direct), and (4) push `main` and `vX.Y.Z` to `origin` (GitHub; use `-c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897` if direct `github.com:443` fails while Windows system proxy is active).

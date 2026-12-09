@@ -12,7 +12,10 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <h2>自动清理策略</h2>
+        <div class="title-with-tip">
+          <h2>自动清理策略</h2>
+          <HelpTip content="执行间隔表示后台每隔多少小时检查一次过期文件；只删除已上传成功且超过保留天数的报告。" />
+        </div>
         <el-tag :type="form.cleanup_enabled ? 'success' : 'info'">
           {{ form.cleanup_enabled ? "已启用" : "已停用" }}
         </el-tag>
@@ -37,9 +40,6 @@
           </el-form-item>
         </div>
       </el-form>
-      <p class="section-note">
-        执行间隔表示后台每隔多少小时检查一次过期文件；只删除已上传成功且超过保留天数的报告。
-      </p>
     </section>
 
     <section class="surface">
@@ -69,9 +69,11 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <h2>手动清理</h2>
+        <div class="title-with-tip">
+          <h2>手动清理</h2>
+          <HelpTip content="手动清理立即按照当前保留天数执行，不改变自动清理策略。" />
+        </div>
       </div>
-      <p class="section-note">手动清理立即按照当前保留天数执行，不改变自动清理策略。</p>
       <div class="danger-actions">
         <el-button :loading="cleaning === 'reports'" @click="cleanup('reports')">清理过期报告</el-button>
         <el-button :loading="cleaning === 'logs'" @click="cleanup('logs')">清理过期日志</el-button>
@@ -85,6 +87,7 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { DocumentChecked, Refresh } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 import { formatTime } from "@/utils/format";
 
 const loading = ref(false);

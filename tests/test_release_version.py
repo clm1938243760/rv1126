@@ -7,7 +7,7 @@ from gadget_msc_printer.version import application_version
 
 class ReleaseIdentityTests(unittest.TestCase):
     def test_health_identity_matches_source_project_and_installed_version_takes_precedence(self):
-        self.assertEqual(application_version(), '1.2.1')
+        self.assertEqual(application_version(), '1.3.0')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root/'pyproject.toml').write_text('[project]\nversion = "0.82.1"\n')

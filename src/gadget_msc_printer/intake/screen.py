@@ -45,6 +45,29 @@ CONFIRM_HINTS = {
     'hid_disabled': '请切换到带键鼠的 USB 模式',
     'usb_busy': '正在接收报告，请稍后再按键',
     'entry_actions_not_configured': '请在管理网页配置填写动作',
+    'screen_checking': '正在比对目标设备屏幕，请稍候…',
+    'screen_mismatch': '当前非预设录入画面，请切回登记页后重按',
+    'screen_capture_unavailable': '采集卡画面不可用，请检查信号线',
+    'screen_template_missing': '请先在网页截取设备预设画面',
+    'screen_target_out_of_bounds': '目标窗口超出屏幕范围，请移回画面内',
+    'screen_guard_not_configured': '请先框选屏幕校验锚点',
+}
+SCREEN_GUARD_CONFIRM_STATES = {
+    'screen_checking': ('画面校验中', '#87baff', 'scan', '#132238'),
+    'screen_mismatch': ('非录入画面', '#ff919a', 'alert', '#331d24'),
+    'screen_target_out_of_bounds': ('窗口已出界', '#ff919a', 'alert', '#331d24'),
+    'screen_capture_unavailable': ('采集卡无信号', '#ff919a', 'alert', '#331d24'),
+    'screen_template_missing': ('未截取模板', '#ff919a', 'alert', '#331d24'),
+    'screen_guard_not_configured': ('未配置锚点', '#ff919a', 'alert', '#331d24'),
+}
+SCREEN_GUARD_BADGES = {
+    'ready': ('画面就绪', '#76ddc3', '#102820'),
+    'checking': ('校验中', '#87baff', '#132238'),
+    'mismatch': ('非录入页', '#f2ca79', '#2b2412'),
+    'mismatch_blocked': ('非录入页', '#ff919a', '#331d24'),
+    'out_of_bounds': ('窗口超界', '#ff919a', '#331d24'),
+    'no_signal': ('无采集信号', '#ff919a', '#331d24'),
+    'unconfigured': ('未配校验', '#f2ca79', '#2b2412'),
 }
 TOASTS = {
     'receiving': ('报告接收中', '#87baff', '#132238', 'paper'),
@@ -71,6 +94,31 @@ def qr_notification(status, now):
     if phase == 'exception' and status.get('reason') == 'camera_unavailable':
         return ''
     return 'scanning' if status.get('qr_scanning') else ''
+
+
+def screen_guard_badge(status):
+    if status.get('phase') != 'waiting_entry':
+        return ''
+    if not status.get('enabled', True):
+        return ''
+    reason = str(status.get('reason') or '')
+    if reason == 'screen_checking':
+        return 'checking'
+    live = status.get('screen_guard_live') or {}
+    state = str(live.get('state') or '')
+    if not state:
+        if reason == 'screen_mismatch':
+            return 'mismatch_blocked'
+        if reason == 'screen_target_out_of_bounds':
+            return 'out_of_bounds'
+        if reason == 'screen_capture_unavailable':
+            return 'no_signal'
+        if reason in ('screen_template_missing', 'screen_guard_not_configured'):
+            return 'unconfigured'
+        return ''
+    if state == 'mismatch' and reason == 'screen_mismatch':
+        return 'mismatch_blocked'
+    return state if state in SCREEN_GUARD_BADGES else ''
 
 
 @lru_cache(maxsize=64)
@@ -150,6 +198,9 @@ def render(status, size=(552, 368), field_page=0, now=None):
         title = '扫码查询中'
     elif phase == 'exception':
         title = ERROR_TITLES.get(reason, title)
+    sg_banner_spec = SCREEN_GUARD_CONFIRM_STATES.get(reason) if confirming else None
+    if sg_banner_spec:
+        title, accent, symbol, _ = sg_banner_spec
 
     def line(text, x, y, pixels, color, available, *, minimum=16, heavy=False, align_right=False):
         text = str(text)
@@ -182,12 +233,31 @@ def render(status, size=(552, 368), field_page=0, now=None):
 
     if confirming:
         hint = CONFIRM_HINTS.get(reason, '请核对待录入信息，无误请按键')
-        line(hint, margin, 116, 25, '#d5dee4', right-margin, minimum=19)
+        if sg_banner_spec:
+            _, banner_tint, _, banner_fill = sg_banner_spec
+            draw.rounded_rectangle((margin, 100, right, 134), radius=9, fill=banner_fill, outline=banner_tint)
+            line(hint, margin+12, 117, 21, banner_tint, max(80, right-margin-24), minimum=16, heavy=True)
+        else:
+            line(hint, margin, 116, 25, '#d5dee4', right-margin, minimum=19)
         fields = required_values(status)
         pages = max(1, (len(fields)+1)//2)
         page = field_page % pages
         if pages > 1:
             line(f'{page+1} / {pages}', right, 24, 16, '#a3b2be', 84, align_right=True)
+        badge_key = screen_guard_badge(status)
+        badge_spec = SCREEN_GUARD_BADGES.get(badge_key)
+        if badge_spec:
+            badge_text, badge_tint, badge_fill = badge_spec
+            badge_right = (right - 56) if pages > 1 else right
+            badge_max_left = margin + 128
+            badge_face = font(16, True)
+            text_w = int(draw.textlength(badge_text, font=badge_face))
+            badge_w = min(badge_right - badge_max_left, max(92, text_w + 34))
+            if badge_w >= 72:
+                badge_left = badge_right - badge_w
+                draw.rounded_rectangle((badge_left, 10, badge_right, 36), radius=13, fill=badge_fill, outline=badge_tint)
+                draw.ellipse((badge_left + 10, 19, badge_left + 18, 27), fill=badge_tint)
+                line(badge_text, badge_left + 24, 23, 16, badge_tint, max(36, badge_w - 32), minimum=13, heavy=True)
         label_width = min(128, width//4)
         for index, (label, value) in enumerate(fields[page*2:page*2+2]):
             top = 148 + index*66
@@ -291,6 +361,7 @@ def main():
                 field_page,
                 notification(status, now),
                 qr_notification(status, now),
+                screen_guard_badge(status),
             )
             if render_key != previous_key:
                 image = frame_image(status, rotation, (width, height), field_page, now=now)

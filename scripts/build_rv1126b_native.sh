@@ -22,3 +22,4 @@ cmake --install "$BUILD/native"
 mkdir -p "$SOURCE/../bin"
 cp "$BUILD/release/bin/"* "$SOURCE/../bin/"
 cp "$BUILD/native/rk3568_pipeline_core_tests" "$BUILD/native/rv1126b_jpeg_encode_tests" "$SOURCE/../bin/"
+aarch64-linux-gnu-gcc -O3 -shared -fPIC "$SOURCE/src/screen_match_c.c" -o "$SOURCE/../bin/libscreen_match.so" -lm

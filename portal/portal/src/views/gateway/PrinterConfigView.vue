@@ -62,21 +62,37 @@
             <el-input v-model="form.usb_serial" maxlength="64" />
           </el-form-item>
           <el-form-item label="未知/异常打印流兜底等待（秒）">
+            <template #label>
+              <span class="title-with-tip">
+                <span>未知/异常打印流兜底等待（秒）</span>
+                <HelpTip content="PJL、PCL、PCL XL、PostScript、PDF 及已识别的私有打印流优先按协议结束，不等待该时间。" />
+              </span>
+            </template>
             <el-input-number v-model="form.idle_complete_seconds" :min="0.5" :max="120" :step="0.5" controls-position="right" />
-            <div class="field-help">PJL、PCL、PCL XL、PostScript、PDF及已识别的私有打印流优先按协议结束，不等待该时间。</div>
           </el-form-item>
           <el-form-item label="最小任务大小（字节）">
             <el-input-number v-model="form.min_job_bytes" :min="1" :max="10485760" controls-position="right" />
           </el-form-item>
           <el-form-item label="ESC/P 点阵针数">
+            <template #label>
+              <span class="title-with-tip">
+                <span>ESC/P 点阵针数</span>
+                <HelpTip content="仅用于经典 ESC/P 点阵打印流，ESC/P2 不使用此设置。" />
+              </span>
+            </template>
             <el-select v-model="form.escp_pins">
               <el-option :value="9" label="9针" />
               <el-option :value="24" label="24针" />
               <el-option :value="48" label="48针" />
             </el-select>
-            <div class="field-help">仅用于经典ESC/P点阵打印流，ESC/P2不使用此设置。</div>
           </el-form-item>
           <el-form-item label="ESC/P2 打印机Profile">
+            <template #label>
+              <span class="title-with-tip">
+                <span>ESC/P2 打印机 Profile</span>
+                <HelpTip :content="selectedEscp2Profile?.detail || '不同喷墨机型的喷头偏移不同，必须按驱动型号选择。'" />
+              </span>
+            </template>
             <el-select v-model="form.escp2_profile">
               <el-option
                 v-for="item in form.escp2_profiles"
@@ -85,7 +101,6 @@
                 :value="item.value"
               />
             </el-select>
-            <div class="field-help">{{ selectedEscp2Profile?.detail || "不同喷墨机型的喷头偏移不同，必须按驱动型号选择。" }}</div>
           </el-form-item>
         </div>
       </section>
@@ -93,9 +108,9 @@
 
     <section class="surface reports-table">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>标准页面语言转换器</h2>
-          <p class="section-note">HP-GL/2由GhostPCL处理；CUPS/PWG Raster和Apple URF使用CUPS过滤器；PCLm直接保留PDF。</p>
+          <HelpTip content="HP-GL/2 由 GhostPCL 处理；CUPS/PWG Raster 和 Apple URF 使用 CUPS 过滤器；PCLm 直接保留 PDF。" />
         </div>
       </div>
       <el-table :data="form.standard_converters" stripe class="desktop-only">
@@ -121,9 +136,9 @@
 
     <section class="surface reports-table">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>仅识别并保留PRN</h2>
-          <p class="section-note">以下私有协议只做保守识别，不生成可能错误的PDF；原始PRN始终保留并可下载分析。</p>
+          <HelpTip content="以下私有协议只做保守识别，不生成可能错误的 PDF；原始 PRN 始终保留并可下载分析。" />
         </div>
       </div>
       <el-table :data="form.identification_only_protocols" stripe max-height="390" class="desktop-only">
@@ -156,9 +171,9 @@
 
     <section class="surface reports-table">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>离线私有协议转换器</h2>
-          <p class="section-note">解析器全部在板端运行；缺失或禁用时保留原始 PRN，不生成错误 PDF。</p>
+          <HelpTip content="解析器全部在板端运行；缺失或禁用时保留原始 PRN，不生成错误 PDF。" />
         </div>
       </div>
       <el-table :data="form.private_decoders" stripe max-height="310" class="desktop-only">
@@ -341,6 +356,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { DocumentChecked, Download, Refresh, View } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 import { formatBytes, formatDateTime, formatTime } from "@/utils/format";
 
 const formRef = ref();

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from ..config import atomic_write_text, has_hid, load_config, resolve_udc_device
 from .hid import HidOutput
 from ..usb_lock import usb_lock
-from .config import BUSY, RUN, ConfigStore, active_profile, validate
+from .config import BUSY, RUN, ConfigStore, active_mode_profile, active_profile, active_qr_profile, validate
 from .history import History
 from .geometry import capture_overlay
 from .pinyin import to_pinyin
@@ -28,6 +28,7 @@ from .qr_query import (
     scan_and_query_codes,
     scan_and_query_jpeg,
 )
+from .screen_guard import ScreenGuardManager, apply_action_offset
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,6 +57,8 @@ class IntakeController:
         self.store = store or ConfigStore(self.gateway_config_path.with_name('recognition.json'))
         self.config = self.store.load()
         self.history = History(Path(data_dir) / 'recognition.sqlite3')
+        self.screen_guard = ScreenGuardManager(Path(data_dir) / 'screen_guard')
+        self.screen_guard.sync_warm_state(self.config.get('screen_guard', {}))
         self.phase = 'starting'
         self.reason = ''
         self.capture_id = ''
@@ -104,6 +107,13 @@ class IntakeController:
         self._qr_once_in_flight = False
         self._qr_scanning = False
         self._qr_scan_started_at = 0.0
+        self._sg_probe_task = None
+        self._sg_last_probe_at = 0.0
+        self._sg_checking = False
+        self._sg_probe_state = ''
+        self._sg_probe_reason = ''
+        self._sg_probe_updated_at = 0.0
+        self._sg_probe_capture_id = ''
         self.qr_decoder = decode_codes_from_jpeg
         self.qr_querier = query_api_for_code
         logging.getLogger('gadget_msc_printer.hid_runtime.hid_output').disabled = True
@@ -158,7 +168,7 @@ class IntakeController:
 
     def snapshot(self):
         self._update_qr_scanning_state()
-        profile = active_profile(self.config)
+        profile = active_mode_profile(self.config)
         ocr_path = self.run/'native-ocr.json'
         try: stamp = (self.capture_id, ocr_path.stat().st_mtime_ns)
         except OSError: stamp = (self.capture_id, None)
@@ -196,6 +206,13 @@ class IntakeController:
             'preview_enabled': self.config['preview_enabled'],
             'preview_rotation': self.config['preview_rotation'], 'updated_at': time.time(),
             'button': read_json(self.run / 'button.json', {}),
+            'screen_guard': copy.deepcopy(self.screen_guard.last_result),
+            'screen_guard_enabled': bool(self.config.get('screen_guard', {}).get('enabled', False)),
+            'screen_guard_live': {
+                'state': 'checking' if self._sg_checking else self._sg_probe_state,
+                'reason': self._sg_probe_reason,
+                'updated_at': self._sg_probe_updated_at,
+            },
         }
 
     def save_config(self, payload):
@@ -211,6 +228,7 @@ class IntakeController:
         was_enabled = self.config['enabled']
         previous_source = self.config.get('source_mode', 'ocr')
         self.config = self.store.save(value)
+        self.screen_guard.sync_warm_state(self.config.get('screen_guard', {}))
         if was_enabled and not self.config['enabled'] and self.phase != 'entering':
             self.invalidate('recognition_disabled')
             native = read_json(self.run / 'native-status.json', {})
@@ -268,8 +286,88 @@ class IntakeController:
         self.scanned_code = ''
         self.qr_polygons = []
         self._qr_manual_pending = False
+        self._reset_screen_guard_live()
         self.phase = 'waiting_paper'
         self.reason = reason
+
+    def _reset_screen_guard_live(self):
+        self._sg_probe_state = ''
+        self._sg_probe_reason = ''
+        self._sg_probe_updated_at = 0.0
+        self._sg_probe_capture_id = ''
+        self._sg_last_probe_at = 0.0
+
+    def _classify_screen_guard_result(self, sg, sg_result, profile=None):
+        if sg_result.get('matched', False):
+            offset = sg_result.get('offset') or {}
+            dx = int(offset.get('dx', 0))
+            dy = int(offset.get('dy', 0))
+            if sg.get('mode') == 'window' and profile and (dx != 0 or dy != 0):
+                try:
+                    apply_action_offset(
+                        profile.get('actions', []),
+                        dx,
+                        dy,
+                        int(self.config['hid']['screen_width']),
+                        int(self.config['hid']['screen_height']),
+                        int(sg_result.get('template_width') or sg.get('template_width') or 0),
+                        int(sg_result.get('template_height') or sg.get('template_height') or 0),
+                    )
+                except ValueError:
+                    return 'out_of_bounds', 'screen_target_out_of_bounds'
+            return 'ready', ''
+        reason = str(sg_result.get('reason') or 'screen_mismatch')
+        if reason == 'screen_capture_unavailable':
+            return 'no_signal', reason
+        if reason in ('screen_template_missing', 'screen_guard_not_configured'):
+            return 'unconfigured', reason
+        if reason == 'screen_target_out_of_bounds':
+            return 'out_of_bounds', reason
+        return 'mismatch', reason
+
+    def _maybe_schedule_screen_guard_probe(self):
+        sg = self.config.get('screen_guard', {})
+        if self.phase != 'waiting_entry' or not self.config.get('enabled', True) or not sg.get('enabled', False):
+            if self._sg_probe_state or self._sg_probe_capture_id:
+                self._reset_screen_guard_live()
+            return
+        if self._sg_checking:
+            return
+        if self._sg_probe_capture_id != self.capture_id:
+            self._sg_probe_capture_id = self.capture_id
+            self._sg_probe_state = 'checking'
+            self._sg_probe_reason = ''
+            self._sg_last_probe_at = 0.0
+        if self._sg_probe_task and not self._sg_probe_task.done():
+            return
+        now = time.monotonic()
+        if self._sg_last_probe_at and now - self._sg_last_probe_at < SCREEN_GUARD_PROBE_INTERVAL_SECONDS:
+            return
+        self._sg_last_probe_at = now
+        self._sg_probe_task = asyncio.create_task(self._run_screen_guard_probe(self.capture_id))
+
+    async def _run_screen_guard_probe(self, expected_cid):
+        sg = copy.deepcopy(self.config.get('screen_guard', {}))
+        is_qr = self.config.get('source_mode', 'ocr') == 'qr_api'
+        profile = copy.deepcopy(active_qr_profile(self.config) if is_qr else active_profile(self.config))
+        try:
+            sg_result = await asyncio.to_thread(self.screen_guard.verify_current_screen, sg)
+        except Exception:
+            sg_result = {'matched': False, 'reason': 'screen_capture_unavailable'}
+        if self.phase != 'waiting_entry' or self.capture_id != expected_cid or self._sg_checking:
+            return
+        state, reason = self._classify_screen_guard_result(sg, sg_result, profile)
+        self._sg_probe_state = state
+        self._sg_probe_reason = reason
+        self._sg_probe_updated_at = time.time()
+        self._sg_last_probe_at = time.monotonic()
+        # Auto-clear a previous screen-guard block once the operator switches back to the target page.
+        if state == 'ready' and self.reason in SCREEN_GUARD_BLOCK_REASONS:
+            self.reason = ''
+        try:
+            atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+        except OSError:
+            pass
 
     def reset_qr_round(self):
         if self.phase == 'entering':
@@ -386,7 +484,7 @@ class IntakeController:
 
     async def test_qr_scan(self, override_config=None):
         config = validate(override_config) if override_config is not None else self.config
-        profile = active_profile(config)
+        profile = active_qr_profile(config)
         upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
         include_barcodes = bool(config['qr_api'].get('include_barcodes', False))
         if self.qr_decoder is decode_codes_from_jpeg:
@@ -424,7 +522,7 @@ class IntakeController:
 
     async def test_qr_query(self, code_value, override_config=None, param_name=''):
         config = validate(override_config) if override_config is not None else self.config
-        profile = active_profile(config)
+        profile = active_qr_profile(config)
         upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
         return await asyncio.to_thread(
             query_code_for_test,
@@ -439,7 +537,7 @@ class IntakeController:
 
     async def _run_qr_scan_once(self, jpeg_bytes, manual=False, native_qr=None):
         config_snapshot = copy.deepcopy(self.config)
-        profile = active_profile(config_snapshot)
+        profile = active_qr_profile(config_snapshot)
         qr_config = config_snapshot['qr_api']
         started = time.monotonic()
         base_timings = {}
@@ -875,6 +973,37 @@ class IntakeController:
                 await asyncio.to_thread(output.close_usb_gadget_fds, 'coordinate_preview')
         return {'x': x, 'y': y}
 
+    async def list_screen_devices(self):
+        return await asyncio.to_thread(self.screen_guard.list_devices, self.config.get('screen_guard', {}))
+
+    async def grab_screen_frame(self, override_config=None):
+        sg = self.config.get('screen_guard', {})
+        if isinstance(override_config, dict):
+            sg = {**sg, **override_config}
+        return await asyncio.to_thread(self.screen_guard.grab_frame_bytes, sg)
+
+    async def capture_screen_template(self, override_config=None):
+        sg = self.config.get('screen_guard', {})
+        if isinstance(override_config, dict):
+            sg = {**sg, **override_config}
+        return await asyncio.to_thread(self.screen_guard.capture_template, sg)
+
+    async def read_screen_template(self):
+        return await asyncio.to_thread(self.screen_guard.read_template_bytes)
+
+    async def test_screen_guard(self, override_config=None):
+        if override_config is not None:
+            if 'screen_guard' in override_config:
+                validated = validate(override_config)
+                sg = validated['screen_guard']
+            else:
+                merged = copy.deepcopy(self.config)
+                merged['screen_guard'] = {**merged.get('screen_guard', {}), **override_config}
+                sg = validate(merged)['screen_guard']
+        else:
+            sg = self.config.get('screen_guard', {})
+        return await asyncio.to_thread(self.screen_guard.verify_current_screen, sg)
+
     async def press(self, pressed_at, sequence):
         now = time.monotonic()
         if sequence <= self.last_button_sequence or not 0 <= now - pressed_at <= .75: return
@@ -885,16 +1014,64 @@ class IntakeController:
             is_qr = self.config.get('source_mode', 'ocr') == 'qr_api'
             if pressed_at < self.ready_at or now - self.last_observed_at > .25:
                 return
+            if self._sg_checking:
+                return
             if not is_qr and (self.absent_since is not None or not self.live.get('paper_detected')):
                 return
             blocker = self._usb_hid_blocker()
             if blocker:
                 self.reason = blocker
                 return
-            profile = copy.deepcopy(active_profile(self.config))
+            profile = copy.deepcopy(active_qr_profile(self.config) if is_qr else active_profile(self.config))
             if not profile['actions']:
                 self.reason = 'entry_actions_not_configured'
                 return
+            sg = self.config.get('screen_guard', {})
+            if sg.get('enabled', False):
+                self._sg_checking = True
+                self.reason = 'screen_checking'
+                try:
+                    atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+                except OSError:
+                    pass
+                try:
+                    sg_result = await asyncio.to_thread(self.screen_guard.verify_current_screen, sg)
+                finally:
+                    self._sg_checking = False
+                self.timings['screen_guard_ms'] = sg_result.get('elapsed_ms', 0.0)
+                state, sg_reason = self._classify_screen_guard_result(sg, sg_result, profile)
+                self._sg_probe_capture_id = self.capture_id
+                self._sg_probe_state = state
+                self._sg_probe_reason = sg_reason
+                self._sg_probe_updated_at = time.time()
+                self._sg_last_probe_at = time.monotonic()
+                if state != 'ready':
+                    self.reason = sg_reason or 'screen_mismatch'
+                    try:
+                        atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+                    except OSError:
+                        pass
+                    return
+                offset = sg_result.get('offset') or {}
+                dx = int(offset.get('dx', 0))
+                dy = int(offset.get('dy', 0))
+                if sg.get('mode') == 'window' and (dx != 0 or dy != 0):
+                    try:
+                        profile['actions'] = apply_action_offset(
+                            profile['actions'],
+                            dx,
+                            dy,
+                            int(self.config['hid']['screen_width']),
+                            int(self.config['hid']['screen_height']),
+                            int(sg_result.get('template_width') or sg.get('template_width') or 0),
+                            int(sg_result.get('template_height') or sg.get('template_height') or 0),
+                        )
+                    except ValueError:
+                        self.reason = 'screen_target_out_of_bounds'
+                        self._sg_probe_state = 'out_of_bounds'
+                        self._sg_probe_reason = 'screen_target_out_of_bounds'
+                        return
+                self.reason = ''
             guard = usb_lock(blocking=False)
             try: guard.__enter__()
             except (BlockingIOError, OSError):
@@ -904,6 +1081,7 @@ class IntakeController:
                 guard.__exit__(None, None, None)
                 return
             values = {key: item.get('value', '') for key, item in self.fields.items()}
+            self._reset_screen_guard_live()
             self.phase, self.reason = 'entering', ''
             self.publish_control()
             self.entry_task = asyncio.create_task(self.fill(profile, values, self.capture_id, guard))
@@ -996,6 +1174,7 @@ class IntakeController:
                 except OSError: fresh = False
                 self.observe(native, live, result, camera_fresh=fresh)
                 self._maybe_schedule_qr_scan()
+                self._maybe_schedule_screen_guard_probe()
                 self.publish_control()
                 atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
             except Exception as exc:
@@ -1011,6 +1190,9 @@ class IntakeController:
         if self._qr_task and not self._qr_task.done():
             self._qr_task.cancel()
             await asyncio.gather(self._qr_task, return_exceptions=True)
+        if self._sg_probe_task and not self._sg_probe_task.done():
+            self._sg_probe_task.cancel()
+            await asyncio.gather(self._sg_probe_task, return_exceptions=True)
         if self.loop_task:
             self.loop_task.cancel()
             await asyncio.gather(self.loop_task, return_exceptions=True)
@@ -1018,5 +1200,14 @@ class IntakeController:
             asyncio.get_running_loop().remove_reader(self.sock.fileno())
             self.sock.close()
             (self.run / 'button.sock').unlink(missing_ok=True)
+        self.screen_guard.close()
         self.history.close()
         self._closed = True
+SCREEN_GUARD_BLOCK_REASONS = frozenset({
+    'screen_mismatch',
+    'screen_capture_unavailable',
+    'screen_template_missing',
+    'screen_target_out_of_bounds',
+    'screen_guard_not_configured',
+})
+SCREEN_GUARD_PROBE_INTERVAL_SECONDS = 1.0

@@ -1,9 +1,9 @@
 <template>
   <div class="page-shell physical-printer-page" v-loading="loading">
     <div class="page-heading">
-      <div>
+      <div class="title-with-tip">
         <h1>实体打印机配置</h1>
-        <p>配置报告 PDF 的实体打印队列；模拟打印采集与实体打印输出相互独立。</p>
+        <HelpTip content="配置报告 PDF 的实体打印队列；模拟打印采集与实体打印输出相互独立。" />
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="scanning" @click="scanDevices">扫描打印机</el-button>
@@ -45,9 +45,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>打印机发现</h2>
-          <p class="section-note physical-heading-note">USB 打印机需连接板子的 USB Host 口；网络打印机也可手工填写 URI。</p>
+          <HelpTip content="USB 打印机需连接板子的 USB Host 口；网络打印机也可手工填写 URI。" />
         </div>
         <el-tag v-if="cups.devices.length" type="success" effect="light">已发现 {{ cups.devices.length }} 台</el-tag>
       </div>
@@ -91,9 +91,9 @@
 
     <section class="surface driver-catalog-surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>选择实体打印机型号</h2>
-          <p class="section-note">型号目录来自 Ubuntu Noble ARM64 软件源；选择型号只生成受控安装计划，不执行网页输入的命令。</p>
+          <HelpTip content="型号目录来自 Ubuntu Noble ARM64 软件源；选择型号只生成受控安装计划，不执行网页输入的命令。" />
         </div>
         <el-tag effect="plain">{{ catalog.total }} 个型号</el-tag>
       </div>
@@ -177,7 +177,12 @@
 
     <el-form ref="formRef" :model="form" label-position="top">
       <section class="surface">
-        <div class="surface-heading"><h2>队列与驱动</h2></div>
+        <div class="surface-heading">
+          <div class="title-with-tip">
+            <h2>队列与驱动</h2>
+            <HelpTip content="HP LaserJet Pro 400 M401 首选“HP LaserJet Pro 400 M401（PCL 6 / PCL XL）”；HL-1218W 仍可选择 brlaser。首次启用自动打印时只打印之后新生成的报告。" />
+          </div>
+        </div>
         <div class="form-grid physical-printer-form">
           <el-form-item label="启用实体打印" prop="enabled">
             <el-switch v-model="form.enabled" inline-prompt active-text="开" inactive-text="关" @change="onEnabledChange" />
@@ -241,9 +246,6 @@
             <el-input-number v-model="form.copies" :min="1" :max="99" controls-position="right" />
           </el-form-item>
         </div>
-        <p class="section-note">
-          HP LaserJet Pro 400 M401 首选“HP LaserJet Pro 400 M401（PCL 6 / PCL XL）”；HL-1218W 仍可选择 brlaser。首次启用自动打印时只打印之后新生成的报告。
-        </p>
       </section>
     </el-form>
 
@@ -359,6 +361,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { DocumentChecked, Refresh, Search } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 
 const formRef = ref();
 const loading = ref(false);

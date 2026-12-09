@@ -1,9 +1,9 @@
 <template>
   <div class="page-shell driver-page" v-loading="loading">
     <div class="page-heading">
-      <div>
+      <div class="title-with-tip">
         <h1>实体打印驱动</h1>
-        <p>导入前仅分析兼容性与安装风险；确认后才安装到板端 CUPS。Windows 驱动和未知可执行文件不会被接受。</p>
+        <HelpTip content="导入前仅分析兼容性与安装风险；确认后才安装到板端 CUPS。Windows 驱动和未知可执行文件不会被接受。" />
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="catalogRefreshing" @click="refreshCatalog(false)">刷新型号目录</el-button>
@@ -21,9 +21,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>完整离线驱动包</h2>
-          <p class="section-note">仅接受签名的 Noble ARM64 .jvdrv；导入后建立本地只读软件源，不会一次安装全部驱动。</p>
+          <HelpTip content="仅接受签名的 Noble ARM64 .jvdrv；导入后建立本地只读软件源，不会一次安装全部驱动。导入前会校验签名、系统版本、ARM64 架构、软件包白名单和 SHA-256。" />
         </div>
       </div>
       <el-upload
@@ -36,7 +36,6 @@
       >
         <el-icon class="driver-upload-icon"><UploadFilled /></el-icon>
         <div class="el-upload__text">选择或拖入 JVLEI 离线驱动包</div>
-        <template #tip><div class="el-upload__tip">校验签名、系统版本、ARM64架构、软件包白名单和SHA-256后才允许导入。</div></template>
       </el-upload>
       <div v-if="offlineUploading" class="driver-progress"><el-progress :percentage="100" :indeterminate="true" :duration="1" /></div>
       <el-descriptions v-if="offlineStaged" :column="2" border class="driver-descriptions">
@@ -52,9 +51,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>现场导入</h2>
-          <p class="section-note">支持 ARM64 或 all 架构的 DEB、PPD / PPD.GZ，以及包含 PPD 和 ARM Filter 的 ZIP、TAR、TGZ、TAR.GZ。</p>
+          <HelpTip content="支持 ARM64 或 all 架构的 DEB、PPD / PPD.GZ，以及包含 PPD 和 ARM Filter 的 ZIP、TAR、TGZ、TAR.GZ。单个文件最大 512 MB，上传只分析，不会立即执行安装。" />
         </div>
       </div>
       <el-upload
@@ -67,7 +66,6 @@
       >
         <el-icon class="driver-upload-icon"><UploadFilled /></el-icon>
         <div class="el-upload__text">选择或拖入 Linux 打印机驱动包</div>
-        <template #tip><div class="el-upload__tip">单个文件最大 512 MB。上传只分析，不会立即执行安装。</div></template>
       </el-upload>
       <div v-if="uploading" class="driver-progress"><el-progress :percentage="100" :indeterminate="true" :duration="1" /></div>
     </section>
@@ -102,9 +100,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>已审核驱动</h2>
-          <p class="section-note">安装后回到“实体打印机配置”页面选择驱动、创建队列并打印测试页。</p>
+          <HelpTip content="安装后回到“实体打印机配置”页面选择驱动、创建队列并打印测试页。" />
         </div>
       </div>
       <el-table :data="drivers" stripe max-height="370" class="desktop-only">
@@ -129,7 +127,10 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div><h2>软件源驱动包</h2><p class="section-note">这里只显示审核白名单；具体型号请在“实体打印机配置”页面搜索。</p></div>
+        <div class="title-with-tip">
+          <h2>软件源驱动包</h2>
+          <HelpTip content="这里只显示审核白名单；具体型号请在“实体打印机配置”页面搜索。" />
+        </div>
       </div>
       <el-table :data="catalog.packages || []" stripe max-height="330" class="desktop-only">
         <el-table-column prop="label" label="驱动包" min-width="250" show-overflow-tooltip />
@@ -141,7 +142,12 @@
     </section>
 
     <section class="surface">
-      <div class="surface-heading"><div><h2>最近安装任务</h2><p class="section-note">APT安装在后台执行，关闭页面不会中断任务。</p></div></div>
+      <div class="surface-heading">
+        <div class="title-with-tip">
+          <h2>最近安装任务</h2>
+          <HelpTip content="APT 安装在后台执行，关闭页面不会中断任务。" />
+        </div>
+      </div>
       <el-table :data="jobs" stripe max-height="300" class="desktop-only">
         <el-table-column prop="created_at" label="开始时间" width="180"><template #default="{ row }">{{ formatTime(row.created_at) }}</template></el-table-column>
         <el-table-column prop="package_name" label="软件包" min-width="230" show-overflow-tooltip />
@@ -177,6 +183,7 @@ import { computed, onMounted, ref } from "vue";
 import { DocumentChecked, Download, Refresh, UploadFilled } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 
 const loading = ref(false);
 const uploading = ref(false);

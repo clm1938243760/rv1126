@@ -523,7 +523,7 @@ def map_record_to_fields(
         raw_val: Any = None
         matched_source = ''
 
-        mapped_path = str(explicit_mapping.get(key) or '').strip()
+        mapped_path = str(spec.get('api_path') or explicit_mapping.get(key) or '').strip()
         if mapped_path:
             if mapped_path == '$qr_code':
                 raw_val = scanned_code

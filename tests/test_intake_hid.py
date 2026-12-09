@@ -4,13 +4,14 @@ from unittest import mock
 
 from gadget_msc_printer.intake.hid import HidOutput, KeyboardFeedbackError
 from gadget_msc_printer.intake.pinyin import to_pinyin
-from gadget_msc_printer.hid_runtime.hid_output import HidOutput as Base, KEY, KEY_CAPSLOCK
+from gadget_msc_printer.hid_runtime.hid_output import HidOutput as Base, KEY, KEY_CAPSLOCK, KEY_NUMLOCK
 
 
 class ConfiguredCaseTests(unittest.IsolatedAsyncioTestCase):
     def output(self, caps):
         output = object.__new__(HidOutput)
         output._wait_caps = mock.AsyncMock(return_value=caps)
+        output._wait_numlock = mock.AsyncMock(return_value=True)
         output._refresh_usb_keyboard_led = mock.AsyncMock()
         output._press_key = mock.AsyncMock()
         return output
@@ -72,6 +73,44 @@ class ConfiguredCaseTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(Base, 'input_text', new=mock.AsyncMock()) as base:
             with self.assertRaises(KeyboardFeedbackError): await output.input_text('aB12', 1, 2, 'custom_id')
         base.assert_not_awaited()
+
+    async def test_non_ascii_ensures_numlock_on_and_restores_initial_state(self):
+        for initial_numlock in (False, True):
+            with self.subTest(initial_numlock=initial_numlock):
+                numlock = initial_numlock
+                output = self.output(False)
+                output.config = SimpleNamespace(non_ascii_mode='alt_numpad_hex')
+                entered_with_numlock = None
+
+                async def press(modifier, code):
+                    nonlocal numlock
+                    if code == KEY_NUMLOCK:
+                        numlock = not numlock
+
+                async def wait_numlock(*args, **kwargs):
+                    return numlock
+
+                async def base_input(self_obj, text, x, y, field=''):
+                    nonlocal entered_with_numlock
+                    entered_with_numlock = numlock
+
+                output._press_key.side_effect = press
+                output._wait_numlock.side_effect = wait_numlock
+                with (mock.patch('gadget_msc_printer.intake.hid.asyncio.sleep', new=mock.AsyncMock()),
+                      mock.patch.object(Base, 'input_text', new=base_input)):
+                    await output.input_text('周安楠', 10, 20, 'patient_name')
+                self.assertTrue(entered_with_numlock)
+                self.assertEqual(numlock, initial_numlock)
+
+    async def test_non_ascii_failed_numlock_feedback_never_edits_field(self):
+        output = self.output(False)
+        output.config = SimpleNamespace(non_ascii_mode='alt_numpad_hex')
+        output._wait_numlock = mock.AsyncMock(return_value=None)
+        with mock.patch.object(Base, 'input_text', new=mock.AsyncMock()) as base:
+            with self.assertRaises(KeyboardFeedbackError):
+                await output.input_text('周安楠', 10, 20, 'patient_name')
+        base.assert_not_awaited()
+        self.assertEqual(output._press_key.await_args_list, [mock.call(0, KEY_NUMLOCK)] * 2)
 
     async def test_absolute_preview_sends_one_unpressed_report_at_actual_click_coordinates(self):
         output = Base(SimpleNamespace(mouse_backend='usb_gadget', screen_width=1920, screen_height=1080))

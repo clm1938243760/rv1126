@@ -153,7 +153,7 @@ class CompanyUpdateConfig:
 class TerminalRegisterConfig:
     endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
     name: str = ""
-    client_version: str = "1.2.1"
+    client_version: str = "1.3.0"
     hospital_code: str = ""
     hospital_area_code: str = ""
     dept_code: str = ""

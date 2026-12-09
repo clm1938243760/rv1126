@@ -229,27 +229,115 @@ textarea {
 }
 
 .gateway-tabs {
-  height: 52px;
-  flex: 0 0 52px;
+  height: 44px;
+  flex: 0 0 44px;
   display: flex;
   align-items: stretch;
+  justify-content: space-between;
   border-bottom: 1px solid var(--line);
   background: #fff;
 }
 
-.gateway-tabs a {
-  min-width: 140px;
-  display: grid;
-  place-items: center;
+.gateway-tabs-scroll {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.gateway-tab-item {
+  flex: 0 0 auto;
+  min-width: 112px;
+  max-width: 200px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 14px;
   border-right: 1px solid var(--line);
   border-bottom: 2px solid transparent;
   color: #425267;
-  text-decoration: none;
+  font-size: 13.5px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.gateway-tabs a.router-link-active {
+.gateway-tab-item:hover {
+  background: #f5f9fc;
+  color: #1d2b3d;
+}
+
+.gateway-tab-item.is-active {
   border-bottom-color: var(--primary);
   color: var(--primary);
+  background: #f3fafe;
+  font-weight: 500;
+}
+
+.gateway-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gateway-tab-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: #8c9aa8;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.gateway-tab-close:hover {
+  background: rgba(7, 152, 221, 0.14);
+  color: var(--primary);
+}
+
+.gateway-tabs-menu {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  border-left: 1px solid var(--line);
+}
+
+.gateway-tabs-menu-btn {
+  width: 38px;
+  border: 0;
+  background: transparent;
+  color: #5b6d80;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.gateway-tabs-menu-btn:hover {
+  background: #f5f9fc;
+  color: var(--primary);
+}
+
+.title-with-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.title-with-tip h1,
+.title-with-tip h2,
+.title-with-tip h3 {
+  margin: 0;
 }
 
 .gateway-content {
@@ -1237,9 +1325,9 @@ textarea {
     overflow-y: hidden;
   }
 
-  .gateway-tabs a {
-    min-width: 128px;
-    flex: 0 0 128px;
+  .gateway-tab-item {
+    min-width: 104px;
+    padding: 0 12px;
   }
 
   .gateway-content {

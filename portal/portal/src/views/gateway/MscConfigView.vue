@@ -49,7 +49,12 @@
 
     <el-form ref="formRef" :model="form" label-position="top">
       <section class="surface">
-        <div class="surface-heading"><h2>镜像与采集</h2></div>
+        <div class="surface-heading">
+          <div class="title-with-tip">
+            <h2>镜像与采集</h2>
+            <HelpTip content="开启“零拔插只读模式”且关闭“读取后自动删除”时，网关直接只读解析 U 盘镜像提取新报告，全程不断开 USB / UDC，避免检查仪器枚举卡死（建议容量设为 512MB 及以上）。只处理新增或内容变更的报告；开启去重后文件名和内容均相同才算重复。若开启“读取后自动删除”，将在发现新报告时回退为拔插读写并删除已转出的源文件；受保护文件不会作为报告读取或删除。" />
+          </div>
+        </div>
         <div class="form-grid">
           <el-form-item label="U盘容量（MB）">
             <el-input-number v-model="form.image_size_mb" :min="32" :max="4096" :step="32" controls-position="right" />
@@ -70,15 +75,6 @@
             <el-switch v-model="form.restore_protected_files" inline-prompt active-text="开" inactive-text="关" />
           </el-form-item>
         </div>
-        <p class="section-note">
-          开启“零拔插只读模式”且关闭“读取后自动删除”时，网关直接只读解析 U 盘镜像提取新报告，全程不断开 USB / UDC，避免检查仪器枚举卡死（建议将 U 盘容量设为 512MB 及以上）。
-        </p>
-        <p class="section-note">
-          只处理新增或内容变更的报告，不补传 U 盘内未变动的文件。开启去重后，文件名和内容均相同才算重复。
-        </p>
-        <p class="section-note">
-          若开启“读取后自动删除”，将在发现新报告时回退为拔插读写并删除已转出的源文件；受保护文件不会作为报告读取或删除。
-        </p>
       </section>
 
       <section class="surface">
@@ -110,6 +106,7 @@ import { computed, onMounted, reactive, ref } from "vue";
 import { CircleCheck, DocumentChecked, Refresh, RefreshRight, Warning } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 import { formatBytes } from "@/utils/format";
 
 const formRef = ref();

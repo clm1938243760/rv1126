@@ -58,9 +58,42 @@
 
       <section class="gateway-workspace">
         <div class="gateway-tabs">
-          <router-link v-for="item in navigation" :key="item.path" :to="item.path">
-            {{ item.label }}
-          </router-link>
+          <div class="gateway-tabs-scroll">
+            <div
+              v-for="item in openedTabItems"
+              :key="item.path"
+              class="gateway-tab-item"
+              :class="{ 'is-active': route.path === item.path }"
+              @click="router.push(item.path)"
+            >
+              <span class="gateway-tab-label">{{ item.label }}</span>
+              <button
+                v-if="openedTabItems.length > 1"
+                type="button"
+                class="gateway-tab-close"
+                :aria-label="`关闭${item.label}`"
+                @click.stop="closeTab(item.path)"
+              >
+                <el-icon :size="12"><Close /></el-icon>
+              </button>
+            </div>
+          </div>
+          <el-dropdown
+            v-if="openedTabItems.length > 1"
+            trigger="click"
+            class="gateway-tabs-menu"
+            @command="handleTabCommand"
+          >
+            <button type="button" class="gateway-tabs-menu-btn" aria-label="标签操作">
+              <el-icon :size="14"><ArrowDown /></el-icon>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="close-others">关闭其他标签</el-dropdown-item>
+                <el-dropdown-item command="close-right" :disabled="!hasRightTabs">关闭右侧标签</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </div>
         <main ref="contentRef" class="gateway-content">
           <router-view />
@@ -121,7 +154,7 @@ import {
   SwitchButton,
   UserFilled
 } from "@element-plus/icons-vue";
-import { nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useSessionStore } from "@/stores/session";
 
@@ -130,6 +163,7 @@ const route = useRoute();
 const session = useSessionStore();
 const mobileNavOpen = ref(false);
 const contentRef = ref(null);
+const OPENED_TABS_KEY = "gmp.opened_tabs";
 
 const navigation = [
   { path: "/config", label: "配置管理", icon: Setting },
@@ -143,6 +177,88 @@ const navigation = [
   { path: "/maintenance", label: "存储与清理", icon: Clock },
   { path: "/update", label: "软件升级", icon: Download }
 ];
+
+const navByPath = new Map(navigation.map((item) => [item.path, item]));
+
+function loadInitialTabs() {
+  let saved = [];
+  try {
+    const raw = sessionStorage.getItem(OPENED_TABS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      saved = parsed.filter((path) => navByPath.has(path));
+    }
+  } catch {
+    saved = [];
+  }
+  const current = navByPath.has(route.path) ? route.path : "/config";
+  if (!saved.includes(current)) {
+    saved.push(current);
+  }
+  return saved.length ? saved : [current];
+}
+
+const openedTabs = ref(loadInitialTabs());
+
+const openedTabItems = computed(() =>
+  openedTabs.value.map((path) => navByPath.get(path)).filter(Boolean)
+);
+
+const hasRightTabs = computed(() => {
+  const idx = openedTabs.value.indexOf(route.path);
+  return idx >= 0 && idx < openedTabs.value.length - 1;
+});
+
+function persistTabs() {
+  try {
+    sessionStorage.setItem(OPENED_TABS_KEY, JSON.stringify(openedTabs.value));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function ensureTab(path) {
+  if (!navByPath.has(path)) return;
+  if (!openedTabs.value.includes(path)) {
+    openedTabs.value = [...openedTabs.value, path];
+    persistTabs();
+  }
+}
+
+function closeTab(path) {
+  if (openedTabs.value.length <= 1) return;
+  const idx = openedTabs.value.indexOf(path);
+  if (idx < 0) return;
+  const next = openedTabs.value.filter((p) => p !== path);
+  openedTabs.value = next;
+  persistTabs();
+  if (route.path === path) {
+    const target = next[Math.max(0, idx - 1)] || next[0];
+    if (target) router.push(target);
+  }
+}
+
+function handleTabCommand(command) {
+  if (command === "close-others") {
+    const keep = navByPath.has(route.path) ? route.path : openedTabs.value[0];
+    openedTabs.value = keep ? [keep] : [];
+    persistTabs();
+  } else if (command === "close-right") {
+    const idx = openedTabs.value.indexOf(route.path);
+    if (idx >= 0) {
+      openedTabs.value = openedTabs.value.slice(0, idx + 1);
+      persistTabs();
+    }
+  }
+}
+
+watch(
+  () => route.path,
+  (path) => {
+    ensureTab(path);
+  },
+  { immediate: true }
+);
 
 watch(
   () => route.fullPath,

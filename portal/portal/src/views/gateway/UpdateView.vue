@@ -1,9 +1,9 @@
 <template>
   <div class="page-shell update-page" v-loading="loading">
     <div class="page-heading">
-      <div>
+      <div class="title-with-tip">
         <h1>软件升级</h1>
-        <p>通过公司升级服务检查、下载和安装新版本。开机检查一次，也可以在此手动检查。</p>
+        <HelpTip content="通过公司升级服务检查、下载和安装新版本。开机检查一次，也可以在此手动检查。" />
       </div>
       <div class="page-actions">
         <el-button :icon="Refresh" :loading="loading" @click="loadStatus">刷新状态</el-button>
@@ -34,9 +34,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>设备升级状态</h2>
-          <p class="section-note">自动升级由公司升级策略控制；策略关闭时需要在本页手动下载安装。</p>
+          <HelpTip content="自动升级由公司升级策略控制；策略关闭时需要在本页手动下载安装。" />
         </div>
         <el-tag :type="status.available ? 'success' : 'info'" effect="light">
           {{ status.available ? "代理正常" : "代理离线" }}
@@ -77,8 +77,13 @@
           <el-switch v-model="companyForm.boot_check" inline-prompt active-text="开启" inactive-text="关闭" />
         </el-form-item>
         <el-form-item label="应用编码（appCode）">
+          <template #label>
+            <span class="title-with-tip">
+              <span>应用编码（appCode）</span>
+              <HelpTip content="必须与升级中心的应用编码和升级包清单一致。" />
+            </span>
+          </template>
           <el-input v-model.trim="companyForm.app_code" maxlength="128" placeholder="例如：linux" />
-          <div class="field-tip">必须与升级中心的应用编码和升级包清单一致。</div>
         </el-form-item>
         <el-form-item label="运行平台">
           <el-select v-model="companyForm.platform" class="full-width">
@@ -123,9 +128,9 @@
 
     <section class="surface">
       <div class="surface-heading">
-        <div>
+        <div class="title-with-tip">
           <h2>待处理更新</h2>
-          <p class="section-note">安装前会等待正在上传的报告，备份现场配置，并通过软链接原子切换版本。</p>
+          <HelpTip content="安装前会等待正在上传的报告，备份现场配置，并通过软链接原子切换版本。" />
         </div>
         <div class="page-actions">
           <el-button :icon="Download" :loading="downloading" :disabled="!canDownload" @click="downloadUpdate">下载升级包</el-button>
@@ -155,6 +160,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { CircleCheck, Download, Refresh, RefreshLeft, Search } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { api, errorMessage } from "@/api/client";
+import HelpTip from "@/components/HelpTip.vue";
 
 const loading = ref(false);
 const checking = ref(false);

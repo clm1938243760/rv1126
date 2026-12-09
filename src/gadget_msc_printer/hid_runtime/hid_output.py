@@ -17,6 +17,7 @@ LOGGER = logging.getLogger(__name__)
 OS_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 OS_O_NOCTTY = getattr(os, "O_NOCTTY", 0)
 KEY_CAPSLOCK = 0x39
+KEY_NUMLOCK = 0x53
 HID_DEVICE_WAIT_SECONDS = 10.0
 HID_WRITE_TIMEOUT_SECONDS = 3.0
 HID_LED_READ_TIMEOUT_SECONDS = 0.2
@@ -92,6 +93,7 @@ NAMED_KEY = {
     "tab": 0x2B,
     "space": 0x2C,
     "delete": 0x4C,
+    "insert": 0x49,
     "right": 0x4F,
     "left": 0x50,
     "down": 0x51,
@@ -100,6 +102,18 @@ NAMED_KEY = {
     "end": 0x4D,
     "pageup": 0x4B,
     "pagedown": 0x4E,
+    "f1": 0x3A,
+    "f2": 0x3B,
+    "f3": 0x3C,
+    "f4": 0x3D,
+    "f5": 0x3E,
+    "f6": 0x3F,
+    "f7": 0x40,
+    "f8": 0x41,
+    "f9": 0x42,
+    "f10": 0x43,
+    "f11": 0x44,
+    "f12": 0x45,
 }
 MODIFIER = {
     "ctrl": 0x01,
@@ -511,6 +525,25 @@ class HidOutput:
         if self.config.keyboard_backend == "ch9350":
             return bool(self._led_state & self.config.ch9350_caps_led_mask)
         return bool(self._led_state & 2)
+
+    def _get_numlock(self) -> Optional[bool]:
+        if self._led_state is None:
+            return None
+        return bool(self._led_state & 1)
+
+    async def _wait_numlock(self, timeout: float = 0.5) -> Optional[bool]:
+        end = asyncio.get_running_loop().time() + timeout
+        state = self._get_numlock()
+        if state is not None:
+            return state
+        while asyncio.get_running_loop().time() < end:
+            if self.config.keyboard_backend != "ch9350":
+                await self._refresh_usb_keyboard_led()
+            state = self._get_numlock()
+            if state is not None:
+                return state
+            await asyncio.sleep(0.05)
+        return self._get_numlock()
 
     async def _wait_caps(self, timeout: float = 0.5) -> Optional[bool]:
         end = asyncio.get_running_loop().time() + timeout

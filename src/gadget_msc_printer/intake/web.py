@@ -66,6 +66,50 @@ def install(application):
             return web.json_response({'ok': False, 'error': str(exc)}, status=409)
         return web.json_response({'ok': True, **snap})
 
+    async def screen_guard_devices(request):
+        data = await controller.list_screen_devices()
+        return web.json_response({'ok': True, **data})
+
+    async def screen_guard_frame(request):
+        device = str(request.query.get('device') or '').strip()
+        override = {'device': device} if device else None
+        try:
+            data = await controller.grab_screen_frame(override)
+        except RuntimeError as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=503)
+        return web.Response(body=data, content_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+    async def screen_guard_capture_template(request):
+        try:
+            body = await request.json() if request.can_read_body else None
+        except Exception:
+            body = None
+        override = body if isinstance(body, dict) else None
+        try:
+            info = await controller.capture_screen_template(override)
+        except RuntimeError as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=503)
+        return web.json_response({'ok': True, **info})
+
+    async def screen_guard_template(request):
+        try:
+            data = await controller.read_screen_template()
+        except FileNotFoundError:
+            raise web.HTTPNotFound(text='尚未截取基准画面')
+        return web.Response(body=data, content_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+    async def screen_guard_test(request):
+        try:
+            body = await request.json() if request.can_read_body else None
+        except Exception:
+            body = None
+        override = body if isinstance(body, dict) else None
+        try:
+            result = await controller.test_screen_guard(override)
+        except (ValueError, TypeError) as exc:
+            return web.json_response({'ok': False, 'error': str(exc)}, status=400)
+        return web.json_response({'ok': True, **result})
+
     async def screen(request):
         from .screen import board_ip, png_preview
         value = controller.snapshot()
@@ -122,6 +166,11 @@ def install(application):
         web.post('/api/recognition/mouse-preview', mouse_preview),
         web.post('/api/recognition/qr-test', qr_test),
         web.post('/api/recognition/qr-reset', qr_reset),
+        web.get('/api/recognition/screen-guard/devices', screen_guard_devices),
+        web.get('/api/recognition/screen-guard/frame', screen_guard_frame),
+        web.post('/api/recognition/screen-guard/capture-template', screen_guard_capture_template),
+        web.get('/api/recognition/screen-guard/template', screen_guard_template),
+        web.post('/api/recognition/screen-guard/test', screen_guard_test),
         web.get('/api/recognition/screen', screen),
         web.get('/api/recognition/preview', preview),
         web.route('*', '/api/recognition/video/{path:.*}', video),
