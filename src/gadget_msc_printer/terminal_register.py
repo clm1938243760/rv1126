@@ -16,7 +16,7 @@ from .config import TerminalRegisterConfig
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_TERMINAL_REGISTER_ENDPOINT = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
-DEFAULT_CLIENT_VERSION = "1.2.0"
+DEFAULT_CLIENT_VERSION = "1.2.1"
 DEFAULT_DICOM_JSON = json.dumps(
     {
         "pluginPath": None,

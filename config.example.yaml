@@ -69,20 +69,21 @@ msc:
   enabled: true
   deduplicate: true
   auto_delete: false
+  zero_unplug_readonly: true
   restore_protected_files: true
   protected_files: []
   protected_seed_dir: /var/lib/gadget-msc-printer/msc_protected
   gadget_dir: /sys/kernel/config/usb_gadget/gmp_msc
   udc_device: auto
   image_path: /var/lib/gadget-msc-printer/msc/ums_shared.img
-  image_size_mb: 64
+  image_size_mb: 512
   label: USB DISK
   mount_dir: /var/lib/gadget-msc-printer/msc_mount
   output_dir: /var/lib/gadget-msc-printer/msc_files
   state_dir: /var/lib/gadget-msc-printer/state/msc
   stable_seconds: 0.5
   quiet_seconds: 1.0
-  rebind_delay_seconds: 5.0
+  rebind_delay_seconds: 0.0
   copy_recursive: true
   ignore_names:
     - System Volume Information

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
-from gadget_msc_printer.config import MscConfig
+from gadget_msc_printer.config import MscConfig, PdfConfig
 from gadget_msc_printer.msc_monitor import MscMonitor
+from gadget_msc_printer.pdf_converter import PdfConverter
+from test_fat_reader import build_fat32_mbr_image, build_sample_fibx
 
 
 class StubConverter:
@@ -41,6 +44,7 @@ class MscMonitorTests(unittest.TestCase):
             mount_dir=str(root / "mount"),
             output_dir=str(root / "output"),
             state_dir=str(root / "state"),
+            protected_seed_dir=str(root / "seed"),
         )
         self.monitor = MscMonitor(config)
 
@@ -73,7 +77,8 @@ class MscMonitorTests(unittest.TestCase):
         def record_sleep(seconds: float) -> None:
             events.append(("sleep", seconds))
 
-        self.assertEqual(self.monitor.config.rebind_delay_seconds, 5.0)
+        self.assertEqual(self.monitor.config.rebind_delay_seconds, 0.0)
+        self.monitor.config.rebind_delay_seconds = 5.0
         with (
             patch.object(self.monitor, "_unbind_gadget", side_effect=lambda: (events.append(("unbind", None)), "fcc00000.usb")[1]),
             patch.object(self.monitor, "_detach_backing_file", side_effect=lambda: events.append(("detach", None))),
@@ -175,6 +180,138 @@ class MscMonitorTests(unittest.TestCase):
         source.unlink()
         self.monitor._synchronize_protected_files()
         self.assertEqual(source.read_text(encoding="utf-8"), "marker=1")
+
+    def test_zero_unplug_readonly_extracts_fibx_and_pdf_without_touching_udc(self) -> None:
+        pdf_out = Path(self.temp.name) / "reports_pdf"
+        self.monitor.converter = PdfConverter(PdfConfig(output_dir=str(pdf_out)))
+        build_fat32_mbr_image(self.image, {"existing.pdf": b"%PDF-1.4\nold\n%%EOF\n"})
+
+        with (
+            patch.object(self.monitor, "_unbind_gadget", side_effect=AssertionError("must not unbind UDC")),
+            patch.object(self.monitor, "_detach_backing_file", side_effect=AssertionError("must not detach lun")),
+            patch.object(self.monitor, "_losetup", side_effect=AssertionError("must not call losetup")),
+            patch.object(self.monitor, "_mount_loop", side_effect=AssertionError("must not mount")),
+            patch.object(self.monitor, "_bind_gadget", side_effect=AssertionError("must not rebind UDC")),
+        ):
+            # 1) Baseline init without touching UDC
+            mtime1 = self.monitor._extract_cycle()
+            self.assertTrue(mtime1)
+            self.assertEqual(list((pdf_out / "msc-new").glob("*.pdf")), [])
+
+            # 2) Windows metadata-only write (System Volume Information) must copy 0 and never unbind
+            build_fat32_mbr_image(
+                self.image,
+                {
+                    "existing.pdf": b"%PDF-1.4\nold\n%%EOF\n",
+                    "System Volume Information/WPSettings.dat": b"\x01\x02\x03\x04",
+                },
+            )
+            mtime2 = self.monitor._extract_cycle()
+            self.assertTrue(mtime2)
+            self.assertEqual(list((pdf_out / "msc-new").glob("*.pdf")), [])
+
+            # 3) FibroScan writes new .fibx + Chinese .pdf -> extracted & converted with zero UDC unbind
+            fibx_bytes = build_sample_fibx(b"%PDF-1.4\nfibroscan-ok\n%%EOF\n")
+            pdf_bytes = b"%PDF-1.4\nchinese-report\n%%EOF\n"
+            build_fat32_mbr_image(
+                self.image,
+                {
+                    "existing.pdf": b"%PDF-1.4\nold\n%%EOF\n",
+                    "System Volume Information/WPSettings.dat": b"\x01\x02\x03\x04",
+                    "FibroScan/张三_肝弹.fibx": fibx_bytes,
+                    "FibroScan/李四报告.pdf": pdf_bytes,
+                },
+            )
+            mtime3 = self.monitor._extract_cycle()
+            self.assertTrue(mtime3)
+            self.assertEqual(self.udc_attr.read_text(encoding="utf-8").strip(), "fcc00000.usb")
+            self.assertEqual(self.file_attr.read_text(encoding="utf-8").strip(), str(self.image))
+
+            generated = sorted((pdf_out / "msc-new").glob("*.pdf"))
+            self.assertEqual(len(generated), 2)
+            contents = {p.read_bytes() for p in generated}
+            self.assertIn(b"%PDF-1.4\nfibroscan-ok\n%%EOF\n", contents)
+            self.assertIn(pdf_bytes, contents)
+
+            # 4) Re-running extract with unchanged files copies nothing new
+            mtime4 = self.monitor._extract_cycle()
+            self.assertTrue(mtime4)
+            self.assertEqual(len(list((pdf_out / "msc-new").glob("*.pdf"))), 2)
+
+    def test_zero_unplug_readonly_defers_mid_write_fibx_and_pdf_until_complete(self) -> None:
+        build_fat32_mbr_image(self.image, {})
+        self.assertTrue(self.monitor._extract_cycle())
+
+        # Truncated ZIP (.fibx) and truncated PDF (missing %%EOF)
+        good_fibx = build_sample_fibx()
+        build_fat32_mbr_image(
+            self.image,
+            {
+                "half.fibx": good_fibx[: len(good_fibx) // 2],
+                "half.pdf": b"%PDF-1.4\nincomplete-body-without-eof",
+            },
+        )
+        # Should defer (return None) and copy nothing
+        self.assertIsNone(self.monitor._extract_cycle())
+        self.assertEqual(list(self.monitor.output_dir.rglob("*.*")), [])
+
+        # Now complete both files -> should extract immediately
+        build_fat32_mbr_image(
+            self.image,
+            {
+                "half.fibx": good_fibx,
+                "half.pdf": b"%PDF-1.4\ncomplete-body\n%%EOF\n",
+            },
+        )
+        self.assertTrue(self.monitor._extract_cycle())
+        copied_names = sorted(p.name for p in self.monitor.output_dir.rglob("*.*"))
+        self.assertEqual(copied_names, ["half.fibx", "half.pdf"])
+
+    def test_zero_unplug_readonly_backs_up_protected_file_without_unbind(self) -> None:
+        self.monitor.config.protected_files = ["DEVICE.INI"]
+        self.monitor.config.restore_protected_files = True
+        build_fat32_mbr_image(self.image, {"DEVICE.INI": b"id=fibroscan\n"})
+        with patch.object(self.monitor, "_unbind_gadget", side_effect=AssertionError("must not unbind")):
+            self.assertTrue(self.monitor._extract_cycle())
+        seed = self.monitor.protected_seed_dir / "DEVICE.INI"
+        self.assertTrue(seed.is_file())
+        self.assertEqual(seed.read_bytes(), b"id=fibroscan\n")
+
+        # If protected file goes missing, falls back to writable cycle to restore it
+        build_fat32_mbr_image(self.image, {})
+        with (
+            patch("gadget_msc_printer.usb_lock.usb_lock", return_value=nullcontext()),
+            patch.object(self.monitor, "_extract_cycle_locked", return_value="restored") as fallback,
+        ):
+            self.assertEqual(self.monitor._extract_cycle(), "restored")
+            fallback.assert_called_once()
+
+    def test_auto_delete_prescan_skips_unbind_when_only_metadata_changed(self) -> None:
+        self.monitor.config.auto_delete = True
+        build_fat32_mbr_image(self.image, {})
+        self.monitor.state_dir.mkdir(parents=True, exist_ok=True)
+        self.monitor.records_file.touch()
+        self.monitor._save_present({})
+
+        # Metadata-only write should NOT unbind UDC even with auto_delete=True
+        build_fat32_mbr_image(self.image, {"System Volume Information/WPSettings.dat": b"\x01"})
+        with patch.object(self.monitor, "_extract_cycle_locked", side_effect=AssertionError("must skip unbind")):
+            self.assertTrue(self.monitor._extract_cycle())
+
+        # Real new report file DOES trigger writable cycle
+        build_fat32_mbr_image(
+            self.image,
+            {
+                "System Volume Information/WPSettings.dat": b"\x01",
+                "new_report.pdf": b"%PDF-1.4\nhello\n%%EOF\n",
+            },
+        )
+        with (
+            patch("gadget_msc_printer.usb_lock.usb_lock", return_value=nullcontext()),
+            patch.object(self.monitor, "_extract_cycle_locked", return_value="writable") as writable,
+        ):
+            self.assertEqual(self.monitor._extract_cycle(), "writable")
+            writable.assert_called_once()
 
 
 if __name__ == "__main__":

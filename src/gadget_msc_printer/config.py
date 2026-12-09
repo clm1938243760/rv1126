@@ -153,7 +153,7 @@ class CompanyUpdateConfig:
 class TerminalRegisterConfig:
     endpoint: str = "http://192.168.112.139:9081/api/client/saveTerminalConfig"
     name: str = ""
-    client_version: str = "1.2.0"
+    client_version: str = "1.2.1"
     hospital_code: str = ""
     hospital_area_code: str = ""
     dept_code: str = ""
@@ -189,6 +189,7 @@ class MscConfig:
     enabled: bool = True
     deduplicate: bool = True
     auto_delete: bool = False
+    zero_unplug_readonly: bool = True
     restore_protected_files: bool = True
     protected_files: list[str] = field(default_factory=list)
     protected_seed_dir: str = "/var/lib/gadget-msc-printer/msc_protected"
@@ -202,7 +203,7 @@ class MscConfig:
     state_dir: str = "/var/lib/gadget-msc-printer/state/msc"
     stable_seconds: float = 0.5
     quiet_seconds: float = 1.0
-    rebind_delay_seconds: float = 5.0
+    rebind_delay_seconds: float = 0.0
     copy_recursive: bool = True
     ignore_names: list[str] = field(default_factory=lambda: ["System Volume Information", "$RECYCLE.BIN"])
     report_extensions: list[str] = field(

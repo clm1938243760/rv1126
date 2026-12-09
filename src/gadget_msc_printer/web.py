@@ -1281,6 +1281,8 @@ class ConfigWebApp:
                 "actual_size_bytes": actual_size,
                 "label": config.msc.label,
                 "auto_delete": config.msc.auto_delete,
+                "zero_unplug_readonly": config.msc.zero_unplug_readonly,
+                "readonly_active": config.msc.zero_unplug_readonly and not config.msc.auto_delete,
                 "deduplicate": config.msc.deduplicate and config.upload.deduplicate,
                 "restore_protected_files": config.msc.restore_protected_files,
                 "protected_files": list(config.msc.protected_files),
@@ -1295,6 +1297,7 @@ class ConfigWebApp:
         config = load_config(self.config_path)
         previous_runtime = (
             config.msc.auto_delete,
+            config.msc.zero_unplug_readonly,
             config.msc.deduplicate,
             config.msc.restore_protected_files,
             tuple(config.msc.protected_files),
@@ -1302,10 +1305,13 @@ class ConfigWebApp:
         try:
             config.msc.image_size_mb = int(payload.get("image_size_mb", config.msc.image_size_mb))
             config.msc.label = str(payload.get("label", config.msc.label)).strip().upper()
-            for name in ("auto_delete", "deduplicate", "restore_protected_files"):
+            for name in ("auto_delete", "zero_unplug_readonly", "deduplicate", "restore_protected_files"):
                 if name in payload and not isinstance(payload[name], bool):
                     raise ValueError(f"{name} must be a boolean")
             config.msc.auto_delete = payload.get("auto_delete", config.msc.auto_delete)
+            config.msc.zero_unplug_readonly = payload.get(
+                "zero_unplug_readonly", config.msc.zero_unplug_readonly
+            )
             config.msc.restore_protected_files = payload.get(
                 "restore_protected_files", config.msc.restore_protected_files
             )
@@ -1330,6 +1336,7 @@ class ConfigWebApp:
 
         current_runtime = (
             config.msc.auto_delete,
+            config.msc.zero_unplug_readonly,
             config.msc.deduplicate,
             config.msc.restore_protected_files,
             tuple(config.msc.protected_files),

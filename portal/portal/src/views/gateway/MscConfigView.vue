@@ -27,6 +27,12 @@
         <strong :class="form.active ? 'success-text' : ''">{{ form.active ? "U盘模式运行中" : "当前未启用" }}</strong>
       </div>
       <div class="summary-item">
+        <span>采集方式</span>
+        <strong :class="isReadonlyActive ? 'success-text' : ''">
+          {{ isReadonlyActive ? "零拔插只读采集" : "拔插读写采集" }}
+        </strong>
+      </div>
+      <div class="summary-item">
         <span>受保护文件</span>
         <strong>{{ protectedCount }} 个</strong>
       </div>
@@ -54,6 +60,9 @@
           <el-form-item label="重复文件去重">
             <el-switch v-model="form.deduplicate" inline-prompt active-text="开" inactive-text="关" />
           </el-form-item>
+          <el-form-item label="零拔插只读模式">
+            <el-switch v-model="form.zero_unplug_readonly" inline-prompt active-text="开" inactive-text="关" />
+          </el-form-item>
           <el-form-item label="读取后自动删除">
             <el-switch v-model="form.auto_delete" inline-prompt active-text="开" inactive-text="关" />
           </el-form-item>
@@ -62,10 +71,13 @@
           </el-form-item>
         </div>
         <p class="section-note">
+          开启“零拔插只读模式”且关闭“读取后自动删除”时，网关直接只读解析 U 盘镜像提取新报告，全程不断开 USB / UDC，避免检查仪器枚举卡死（建议将 U 盘容量设为 512MB 及以上）。
+        </p>
+        <p class="section-note">
           只处理新增或内容变更的报告，不补传 U 盘内未变动的文件。开启去重后，文件名和内容均相同才算重复。
         </p>
         <p class="section-note">
-          自动删除仅在复制校验和 PDF 转换成功后执行；受保护文件不会作为报告读取或删除。
+          若开启“读取后自动删除”，将在发现新报告时回退为拔插读写并删除已转出的源文件；受保护文件不会作为报告读取或删除。
         </p>
       </section>
 
@@ -110,6 +122,8 @@ const form = reactive({
   actual_size_bytes: 0,
   label: "USB DISK",
   auto_delete: false,
+  zero_unplug_readonly: true,
+  readonly_active: true,
   deduplicate: true,
   restore_protected_files: true,
   protected_files: [],
@@ -118,6 +132,7 @@ const form = reactive({
   active: false
 });
 const protectedCount = computed(() => protectedLines().length);
+const isReadonlyActive = computed(() => Boolean(form.zero_unplug_readonly && !form.auto_delete));
 const labelRules = [
   { required: true, message: "请输入U盘卷标", trigger: "blur" },
   { pattern: /^[\x20-\x7e]{1,11}$/, message: "卷标只能使用最多 11 个 ASCII 字符", trigger: "blur" }
@@ -152,6 +167,7 @@ async function saveConfig() {
       image_size_mb: form.image_size_mb,
       label: form.label,
       auto_delete: form.auto_delete,
+      zero_unplug_readonly: form.zero_unplug_readonly,
       deduplicate: form.deduplicate,
       restore_protected_files: form.restore_protected_files,
       protected_files: protectedLines()

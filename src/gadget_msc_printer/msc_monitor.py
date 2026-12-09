@@ -3,20 +3,57 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import io
 import json
 import logging
 import shutil
 import subprocess
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from pathlib import PurePosixPath
 
 from .config import MscConfig, atomic_write_text, resolve_udc_device
+from .fat_reader import (
+    FatFileEntry,
+    FatImageReader,
+    FatIncompleteError,
+    UnsupportedFilesystemError,
+)
 from .intake.report_activity import note_receiving
 from .pdf_converter import PdfConverter
 
 LOGGER = logging.getLogger(__name__)
+CONVERTIBLE_SUFFIXES = frozenset({".pdf", ".bmp", ".jpg", ".jpeg", ".png", ".txt", ".fibx"})
+MAX_INCOMPLETE_RETRIES = 5
+
+
+def _is_payload_complete(name: str, data: bytes) -> bool:
+    if not data:
+        return False
+    suffix = PurePosixPath(name).suffix.lower()
+    if suffix == ".fibx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+                if not archive.infolist():
+                    return False
+                return archive.testzip() is None
+        except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+            return False
+    if suffix == ".pdf":
+        if data.lstrip().startswith(b"%PDF-"):
+            return b"%%EOF" in data[-4096:]
+        return True
+    if suffix == ".png":
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return b"IEND" in data[-64:]
+        return True
+    if suffix in (".jpg", ".jpeg"):
+        if data.startswith(b"\xff\xd8"):
+            return b"\xff\xd9" in data[-64:]
+        return True
+    return True
 
 
 class MscMonitor:
@@ -32,6 +69,9 @@ class MscMonitor:
         self.present_file = self.state_dir / "present.json"
         self.last_mtime_file = self.state_dir / "last_mtime"
         self._stat_cache: dict[str, tuple[int, int, str]] = {}
+        self._fat_stat_cache: dict[str, tuple[tuple[int, int, int, int], str]] = {}
+        self._fat_image_identity: tuple[int, int] | None = None
+        self._incomplete_attempts: dict[str, tuple[tuple[int, int, int, int], int]] = {}
         self._stop = asyncio.Event()
 
     def stop(self) -> None:
@@ -65,7 +105,8 @@ class MscMonitor:
                     except Exception:
                         LOGGER.exception("msc extract failed; will retry")
                     else:
-                        self._write_last_mtime(extracted_mtime or stable)
+                        if extracted_mtime is not None:
+                            self._write_last_mtime(extracted_mtime or stable)
             await asyncio.sleep(0.5)
 
     def _image_mtime(self) -> str:
@@ -73,6 +114,13 @@ class MscMonitor:
             return str(self.image_path.stat().st_mtime_ns)
         except FileNotFoundError:
             return ""
+
+    def _image_stamp(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.image_path.stat()
+            return (st.st_ino, st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            return None
 
     def _read_last_mtime(self) -> str:
         try:
@@ -102,10 +150,320 @@ class MscMonitor:
                 return current
         return ""
 
-    def _extract_cycle(self) -> str:
+    def _extract_cycle(self) -> str | None:
+        if self.config.zero_unplug_readonly:
+            if not self.config.auto_delete:
+                return self._extract_readonly_or_fallback()
+            should_unbind = self._readonly_needs_writable_cycle()
+            if should_unbind is False:
+                return self._image_mtime()
+            if should_unbind is None:
+                return None
         from .usb_lock import usb_lock
         with usb_lock():
             return self._extract_cycle_locked()
+
+    def _extract_readonly_or_fallback(self) -> str | None:
+        try:
+            extracted_mtime, needs_writable = self._extract_readonly_image()
+        except UnsupportedFilesystemError as exc:
+            LOGGER.warning(
+                "msc image is not FAT12/16/32 (%s); falling back to unbind mount",
+                exc,
+            )
+            from .usb_lock import usb_lock
+            with usb_lock():
+                return self._extract_cycle_locked()
+        if needs_writable:
+            LOGGER.info("msc protected file missing; falling back to writable restore cycle")
+            from .usb_lock import usb_lock
+            with usb_lock():
+                return self._extract_cycle_locked()
+        return extracted_mtime
+
+    def _sync_fat_cache_identity(self, stamp: tuple[int, int, int]) -> None:
+        identity = (stamp[0], stamp[1])
+        if self._fat_image_identity != identity:
+            self._fat_stat_cache.clear()
+            self._incomplete_attempts.clear()
+            self._fat_image_identity = identity
+
+    def _record_incomplete_attempt(self, rel: str, fingerprint: tuple[int, int, int, int]) -> int:
+        prev = self._incomplete_attempts.get(rel)
+        count = (prev[1] + 1) if (prev is not None and prev[0] == fingerprint) else 1
+        self._incomplete_attempts[rel] = (fingerprint, count)
+        return count
+
+    def _allowed_extensions(self) -> set[str]:
+        allowed = {ext.lower() for ext in self.config.report_extensions}
+        if ".pdf" in allowed:
+            allowed.add(".fibx")
+        return allowed
+
+    def _filter_fat_entries(self, entries: list[FatFileEntry]) -> list[FatFileEntry]:
+        ignore = {name.lower() for name in self.config.ignore_names}
+        allowed = self._allowed_extensions()
+        selected: list[FatFileEntry] = []
+        for entry in sorted(entries, key=lambda item: item.rel):
+            parts = PurePosixPath(entry.rel).parts
+            if any(part.lower() in ignore for part in parts):
+                continue
+            if self._is_protected_rel(entry.rel):
+                continue
+            if entry.name.startswith("~$"):
+                continue
+            suffix = PurePosixPath(entry.name).suffix.lower()
+            if allowed and suffix not in allowed:
+                continue
+            selected.append(entry)
+        return selected
+
+    def _readonly_check_protected_files(
+        self,
+        reader: FatImageReader,
+        all_entries: list[FatFileEntry],
+        mtime_before: str,
+    ) -> tuple[bool, bool]:
+        """Return (needs_writable_restore, torn_read)."""
+        if not self.config.protected_files:
+            return (False, False)
+        by_rel_lower = {entry.rel.lower(): entry for entry in all_entries}
+        self.protected_seed_dir.mkdir(parents=True, exist_ok=True)
+        needs_restore = False
+        for configured in self.config.protected_files:
+            rel_posix = PurePosixPath(str(configured).strip()).as_posix().lstrip("./")
+            if not rel_posix:
+                continue
+            seed = self.protected_seed_dir.joinpath(*PurePosixPath(rel_posix).parts)
+            entry = by_rel_lower.get(rel_posix.lower())
+            if entry is not None:
+                if not seed.exists():
+                    data = reader.read_file_bytes(entry)
+                    if self._image_mtime() != mtime_before:
+                        return (False, True)
+                    seed.parent.mkdir(parents=True, exist_ok=True)
+                    seed.write_bytes(data)
+                    LOGGER.info("msc protected file backed up (readonly): %s", rel_posix)
+                continue
+            if self.config.restore_protected_files and seed.is_file():
+                needs_restore = True
+        return (needs_restore, False)
+
+    def _extract_readonly_image(self) -> tuple[str | None, bool]:
+        stamp_before = self._image_stamp()
+        if stamp_before is None:
+            return ("", False)
+        self._sync_fat_cache_identity(stamp_before)
+        mtime_before = str(stamp_before[2])
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.records_file.touch(exist_ok=True)
+
+        try:
+            with FatImageReader(self.image_path) as reader:
+                all_entries = reader.iter_files(recursive=self.config.copy_recursive)
+                if self._image_mtime() != mtime_before:
+                    LOGGER.info("msc image changed during readonly directory scan; retrying")
+                    return (None, False)
+
+                needs_restore, torn = self._readonly_check_protected_files(reader, all_entries, mtime_before)
+                if torn:
+                    return (None, False)
+                if needs_restore:
+                    return (None, True)
+
+                candidates = self._filter_fat_entries(all_entries)
+                if not self.present_file.is_file():
+                    baseline: dict[str, str] = {}
+                    for entry in candidates:
+                        data = reader.read_file_bytes(entry)
+                        if self._image_mtime() != mtime_before:
+                            return (None, False)
+                        digest = hashlib.sha256(data).hexdigest()
+                        baseline[entry.rel] = digest
+                        self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                    self._save_present(baseline)
+                    LOGGER.info("msc readonly baseline initialized with %d existing files (zero-unplug)", len(baseline))
+                    return (mtime_before, False)
+
+                try:
+                    previous = json.loads(self.present_file.read_text(encoding="utf-8"))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    previous = {}
+                present: dict[str, str] = {}
+                records = self._load_records()
+                records.update((PurePosixPath(relative).name, digest) for relative, digest in previous.items())
+                copied = 0
+                deferred = False
+                torn_read = False
+                active_rels = {entry.rel for entry in candidates}
+                for stale in list(self._incomplete_attempts):
+                    if stale not in active_rels:
+                        self._incomplete_attempts.pop(stale, None)
+
+                try:
+                    for entry in candidates:
+                        cached = self._fat_stat_cache.get(entry.rel)
+                        if cached is not None and cached[0] == entry.fingerprint and previous.get(entry.rel) == cached[1]:
+                            present[entry.rel] = cached[1]
+                            continue
+
+                        if entry.size == 0:
+                            attempts = self._record_incomplete_attempt(entry.rel, entry.fingerprint)
+                            if attempts <= MAX_INCOMPLETE_RETRIES:
+                                LOGGER.info("msc readonly empty file pending flush: %s (%d/%d)", entry.rel, attempts, MAX_INCOMPLETE_RETRIES)
+                                deferred = True
+                            else:
+                                LOGGER.warning("msc readonly skipping empty file after retries: %s", entry.rel)
+                            continue
+
+                        try:
+                            data = reader.read_file_bytes(entry)
+                        except FatIncompleteError as exc:
+                            attempts = self._record_incomplete_attempt(entry.rel, entry.fingerprint)
+                            if attempts <= MAX_INCOMPLETE_RETRIES:
+                                LOGGER.info("msc readonly file chain incomplete (%s); will retry (%d/%d)", exc, attempts, MAX_INCOMPLETE_RETRIES)
+                                deferred = True
+                            else:
+                                LOGGER.warning("msc readonly skipping unreadable file after retries: %s (%s)", entry.rel, exc)
+                            continue
+
+                        if self._image_mtime() != mtime_before:
+                            LOGGER.info("msc image changed during readonly file read (%s); retrying", entry.rel)
+                            torn_read = True
+                            return (None, False)
+
+                        digest = hashlib.sha256(data).hexdigest()
+                        if previous.get(entry.rel) == digest:
+                            self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                            present[entry.rel] = digest
+                            self._incomplete_attempts.pop(entry.rel, None)
+                            continue
+
+                        identity = (entry.name, digest)
+                        if self.config.deduplicate and identity in records:
+                            self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                            present[entry.rel] = digest
+                            self._incomplete_attempts.pop(entry.rel, None)
+                            continue
+
+                        if not _is_payload_complete(entry.name, data):
+                            attempts = self._record_incomplete_attempt(entry.rel, entry.fingerprint)
+                            if attempts <= MAX_INCOMPLETE_RETRIES:
+                                LOGGER.info(
+                                    "msc readonly file still incomplete, deferring: %s (%d/%d)",
+                                    entry.rel,
+                                    attempts,
+                                    MAX_INCOMPLETE_RETRIES,
+                                )
+                                deferred = True
+                                continue
+                            LOGGER.warning("msc readonly file remained incomplete after retries, proceeding: %s", entry.rel)
+
+                        self._incomplete_attempts.pop(entry.rel, None)
+                        note_receiving('msc')
+                        target = self._write_output_bytes(entry.rel, data)
+                        if self._sha256_file(target) != digest:
+                            target.unlink(missing_ok=True)
+                            raise OSError(f"msc copy verification failed: {entry.rel}")
+                        if self.converter and target.suffix.lower() in CONVERTIBLE_SUFFIXES:
+                            self.converter.convert(target, "msc")
+                        info: dict[str, str | int] = {
+                            "rel": entry.rel,
+                            "size": entry.size,
+                            "mtime_ns": int(mtime_before),
+                            "sha256": digest,
+                            "signature": f"{entry.rel}|{entry.size}|{digest}",
+                        }
+                        self._append_record(info, target)
+                        records.add(identity)
+                        present[entry.rel] = digest
+                        self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                        copied += 1
+                        LOGGER.info("msc copied (readonly zero-unplug): %s -> %s", entry.rel, target)
+                finally:
+                    if torn_read:
+                        if copied > 0:
+                            self._save_present({**previous, **present})
+                    else:
+                        self._save_present(present)
+        except FatIncompleteError as exc:
+            LOGGER.info("msc readonly FAT structure busy/incomplete (%s); will retry", exc)
+            return (None, False)
+
+        mtime_after = self._image_mtime()
+        LOGGER.info("msc readonly extract complete copied=%d deferred=%s (zero-unplug)", copied, deferred)
+        if deferred or mtime_after != mtime_before:
+            return (None, False)
+        return (mtime_after, False)
+
+    def _readonly_needs_writable_cycle(self) -> bool | None:
+        """Pre-scan FAT image read-only before unbinding in auto_delete mode."""
+        if not self.present_file.is_file():
+            return True
+        stamp_before = self._image_stamp()
+        if stamp_before is None:
+            return False
+        self._sync_fat_cache_identity(stamp_before)
+        mtime_before = str(stamp_before[2])
+        try:
+            with FatImageReader(self.image_path) as reader:
+                all_entries = reader.iter_files(recursive=self.config.copy_recursive)
+                if self._image_mtime() != mtime_before:
+                    return None
+                if self.config.protected_files:
+                    by_rel_lower = {entry.rel.lower(): entry for entry in all_entries}
+                    for configured in self.config.protected_files:
+                        rel_posix = PurePosixPath(str(configured).strip()).as_posix().lstrip("./")
+                        if not rel_posix:
+                            continue
+                        seed = self.protected_seed_dir.joinpath(*PurePosixPath(rel_posix).parts)
+                        present_in_img = rel_posix.lower() in by_rel_lower
+                        if present_in_img and not seed.exists():
+                            return True
+                        if not present_in_img and self.config.restore_protected_files and seed.is_file():
+                            return True
+                candidates = self._filter_fat_entries(all_entries)
+                if not candidates:
+                    LOGGER.info("msc readonly pre-scan found no report files; skipping UDC unbind")
+                    return False
+                try:
+                    previous = json.loads(self.present_file.read_text(encoding="utf-8"))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return True
+                records = self._load_records()
+                records.update((PurePosixPath(relative).name, digest) for relative, digest in previous.items())
+                for entry in candidates:
+                    cached = self._fat_stat_cache.get(entry.rel)
+                    if cached is not None and cached[0] == entry.fingerprint and previous.get(entry.rel) == cached[1]:
+                        continue
+                    data = reader.read_file_bytes(entry)
+                    if self._image_mtime() != mtime_before:
+                        return None
+                    digest = hashlib.sha256(data).hexdigest()
+                    if previous.get(entry.rel) == digest:
+                        self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                        continue
+                    if self.config.deduplicate and (entry.name, digest) in records:
+                        self._fat_stat_cache[entry.rel] = (entry.fingerprint, digest)
+                        continue
+                    return True
+                LOGGER.info("msc readonly pre-scan found no new reports; skipping UDC unbind")
+                return False
+        except UnsupportedFilesystemError:
+            return True
+        except FatIncompleteError:
+            return None
+
+    def _write_output_bytes(self, rel_posix: str, data: bytes) -> Path:
+        rel_path = Path(*PurePosixPath(rel_posix).parts)
+        target = self.output_dir / rel_path
+        if target.exists():
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            target = target.with_name(f"{target.stem}_{stamp}{target.suffix}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
 
     def _extract_cycle_locked(self) -> str:
         udc = self._unbind_gadget()
@@ -189,9 +547,7 @@ class MscMonitor:
     def _iter_files(self) -> list[Path]:
         iterator = self.mount_dir.rglob("*") if self.config.copy_recursive else self.mount_dir.glob("*")
         ignore = set(self.config.ignore_names)
-        allowed = {ext.lower() for ext in self.config.report_extensions}
-        if ".pdf" in allowed:
-            allowed.add(".fibx")
+        allowed = self._allowed_extensions()
         files: list[Path] = []
         for path in iterator:
             if not path.is_file():
@@ -210,9 +566,16 @@ class MscMonitor:
 
     def _is_protected(self, path: Path) -> bool:
         rel = path.relative_to(self.mount_dir).as_posix()
+        return self._is_protected_rel(rel)
+
+    def _is_protected_rel(self, rel: str) -> bool:
+        rel_lower = rel.lower()
         for configured in self.config.protected_files:
             protected = PurePosixPath(str(configured).strip()).as_posix().lstrip("./")
-            if rel == protected or rel.startswith(f"{protected}/"):
+            if not protected:
+                continue
+            protected_lower = protected.lower()
+            if rel_lower == protected_lower or rel_lower.startswith(f"{protected_lower}/"):
                 return True
         return False
 
