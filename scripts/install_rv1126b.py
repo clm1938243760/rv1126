@@ -115,6 +115,7 @@ WantedBy=multi-user.target
     command(sys.executable, str(DEST / 'scripts/install_video_preview.py'))
     if args.activate:
         command('systemctl', 'disable', '--now', 'capture.service')
+        subprocess.run(['systemctl', 'disable', '--now', 'getty@tty1.service'], check=False)
         units = ['cups.service', 'gadget-mode.service', 'gadget-collector.service', 'gadget-web.service', 'jvlei-updater.service']
         command('systemctl', 'enable', *units)
         command('systemctl', 'restart', *units)

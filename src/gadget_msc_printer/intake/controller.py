@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from ..config import atomic_write_text, has_hid, load_config, resolve_udc_device
 from .hid import HidOutput
 from ..usb_lock import usb_lock
-from .config import BUSY, RUN, ConfigStore, active_mode_profile, active_profile, active_qr_profile, validate
+from .config import BUSY, RUN, ConfigStore, active_mode_profile, active_profile, active_qr_profile, is_qr_query_mode, validate
+from .hid_scanner import HidScannerReader
 from .history import History
 from .geometry import capture_overlay
 from .pinyin import to_pinyin
@@ -116,8 +117,38 @@ class IntakeController:
         self._sg_probe_capture_id = ''
         self.qr_decoder = decode_codes_from_jpeg
         self.qr_querier = query_api_for_code
+        self._loop = None
+        self._hid_scan_task = None
+        self._hid_scan_seq = 0
+        self.hid_scanner = HidScannerReader(
+            self._on_hid_scanner_code_threadsafe,
+            button_status_path=self.run / 'button.json',
+        )
+        self._sync_hid_scanner()
         logging.getLogger('gadget_msc_printer.hid_runtime.hid_output').disabled = True
         self.publish_control()
+
+    def _sync_hid_scanner(self):
+        active = bool(self.config.get('enabled', True)) and self.config.get('source_mode', 'ocr') == 'hid_scanner'
+        device = str(self.config.get('hid_scanner', {}).get('device') or 'auto')
+        self.hid_scanner.sync_config(active, device)
+
+    def _on_hid_scanner_code_threadsafe(self, raw_code: str, scanned_at: float) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        loop.call_soon_threadsafe(self._schedule_hid_scanner_code, raw_code, scanned_at)
+
+    def _schedule_hid_scanner_code(self, raw_code: str, scanned_at: float) -> None:
+        if self._stopping or self._closed:
+            return
+        if self.config.get('source_mode', 'ocr') != 'hid_scanner' or not self.config.get('enabled', True):
+            return
+        if self.phase == 'entering':
+            return
+        self._hid_scan_seq += 1
+        seq = self._hid_scan_seq
+        self._hid_scan_task = asyncio.create_task(self.handle_hid_scanner_code(raw_code, scanned_at, seq=seq))
 
     def publish_control(self):
         profile = active_profile(self.config)
@@ -206,6 +237,7 @@ class IntakeController:
             'preview_enabled': self.config['preview_enabled'],
             'preview_rotation': self.config['preview_rotation'], 'updated_at': time.time(),
             'button': read_json(self.run / 'button.json', {}),
+            'hid_scanner': self.hid_scanner.status(),
             'screen_guard': copy.deepcopy(self.screen_guard.last_result),
             'screen_guard_enabled': bool(self.config.get('screen_guard', {}).get('enabled', False)),
             'screen_guard_live': {
@@ -223,12 +255,14 @@ class IntakeController:
             comparison[key] = self.config[key]
         if self.phase != 'entering':
             comparison['source_mode'] = self.config.get('source_mode', 'ocr')
+            comparison['hid_scanner'] = self.config.get('hid_scanner', {'device': 'auto'})
         if self.phase in BUSY and comparison != self.config:
             raise RuntimeError('本次识别或录入尚未结束，请先取走申请单或等待填写完成')
         was_enabled = self.config['enabled']
         previous_source = self.config.get('source_mode', 'ocr')
         self.config = self.store.save(value)
         self.screen_guard.sync_warm_state(self.config.get('screen_guard', {}))
+        self._sync_hid_scanner()
         if was_enabled and not self.config['enabled'] and self.phase != 'entering':
             self.invalidate('recognition_disabled')
             native = read_json(self.run / 'native-status.json', {})
@@ -237,6 +271,7 @@ class IntakeController:
             self._qr_scanning = False
             self._qr_scan_started_at = 0.0
         elif previous_source != self.config.get('source_mode', 'ocr') and self.phase != 'entering':
+            self._hid_scan_seq += 1
             self.invalidate('source_mode_changed')
             native = read_json(self.run / 'native-status.json', {})
             if native.get('capture_id'): self.invalid.add(native['capture_id'])
@@ -348,7 +383,7 @@ class IntakeController:
 
     async def _run_screen_guard_probe(self, expected_cid):
         sg = copy.deepcopy(self.config.get('screen_guard', {}))
-        is_qr = self.config.get('source_mode', 'ocr') == 'qr_api'
+        is_qr = is_qr_query_mode(self.config.get('source_mode', 'ocr'))
         profile = copy.deepcopy(active_qr_profile(self.config) if is_qr else active_profile(self.config))
         try:
             sg_result = await asyncio.to_thread(self.screen_guard.verify_current_screen, sg)
@@ -372,6 +407,7 @@ class IntakeController:
     def reset_qr_round(self):
         if self.phase == 'entering':
             raise RuntimeError('当前正在录入，无法重置')
+        self._hid_scan_seq += 1
         self._qr_last_queried_code = ''
         self._qr_last_failed_at = 0.0
         self._qr_not_found_cache.clear()
@@ -381,9 +417,145 @@ class IntakeController:
         self._qr_scanning = False
         self._qr_scan_started_at = 0.0
         self.invalidate('qr_reset')
-        self.reason = 'press_enter_to_recognize' if self.config['mode'] == 'manual' else ''
+        if self.config.get('source_mode', 'ocr') == 'qr_api' and self.config['mode'] == 'manual':
+            self.reason = 'press_enter_to_recognize'
+        else:
+            self.reason = ''
         self.publish_control()
         return self.snapshot()
+
+    async def handle_hid_scanner_code(self, raw_code: str, scanned_at: float | None = None, *, seq: int | None = None):
+        cleaned_raw = str(raw_code or '').strip()
+        if not cleaned_raw:
+            return
+        if self.config.get('source_mode', 'ocr') != 'hid_scanner' or not self.config.get('enabled', True):
+            return
+        if self.phase == 'entering':
+            return
+        if seq is None:
+            self._hid_scan_seq += 1
+            seq = self._hid_scan_seq
+        config_snapshot = copy.deepcopy(self.config)
+        profile = active_qr_profile(config_snapshot)
+        qr_config = config_snapshot['qr_api']
+        started = time.monotonic()
+
+        candidates = extract_candidates(
+            [{'type': 'HID_SCANNER', 'text': cleaned_raw, 'polygon': []}],
+            qr_config,
+        )
+        self.qr_polygons = []
+        self.qr_engine = 'hid_scanner'
+        if not candidates:
+            cid = f'hid-{int(time.time() * 1000)}-{cleaned_raw[:24]}'
+            self.capture_id = cid
+            self.scanned_code = cleaned_raw
+            self.fields = {}
+            self.timings = {'total_ms': 0.0}
+            self.missing_fields = []
+            self.conflict_fields = []
+            self._reset_screen_guard_live()
+            self.phase, self.reason = 'exception', 'hid_scanner_code_invalid'
+            self.history.record(cid, profile['id'], 'exception', {}, self.timings, self.reason)
+            try:
+                atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+            except OSError:
+                pass
+            return
+
+        cid = f"hid-{int(time.time() * 1000)}-{candidates[0]['value'][:24]}"
+        self.capture_id = cid
+        self.scanned_code = candidates[0]['value']
+        self.fields = {}
+        self.timings = {}
+        self.missing_fields = []
+        self.conflict_fields = []
+        self._reset_screen_guard_live()
+        self.phase = 'recognizing'
+        self.reason = ''
+        self.history.record(cid, profile['id'], 'recognizing')
+        try:
+            atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+        except OSError:
+            pass
+
+        upload_endpoint, default_hospital_code = self._gateway_upload_defaults()
+        config_error = ''
+        last_error = ''
+        failed_code = candidates[0]['value']
+        matched_candidate = None
+        matched_record = None
+        matched_meta = {}
+
+        for cand in candidates[:5]:
+            if seq != self._hid_scan_seq or self.phase == 'entering':
+                return
+            try:
+                record, meta = await asyncio.to_thread(
+                    self.qr_querier,
+                    cand['value'],
+                    qr_config,
+                    upload_endpoint=upload_endpoint,
+                    default_hospital_code=default_hospital_code,
+                )
+            except ValueError as exc:
+                config_error = str(exc)
+                failed_code = cand['value']
+                break
+            except RuntimeError as exc:
+                last_error = str(exc)
+                continue
+            if record is not None:
+                matched_candidate = cand
+                matched_record = record
+                matched_meta = meta
+                break
+
+        if (
+            seq != self._hid_scan_seq
+            or self.phase == 'entering'
+            or self.config.get('source_mode', 'ocr') != 'hid_scanner'
+            or not self.config.get('enabled', True)
+            or self.capture_id != cid
+        ):
+            return
+
+        total_ms = round((time.monotonic() - started) * 1000.0, 2)
+        if config_error and matched_record is None:
+            self.scanned_code = failed_code
+            self.timings = {'total_ms': total_ms}
+            self.phase, self.reason = 'exception', config_error
+            self.history.record(cid, profile['id'], 'exception', {}, self.timings, self.reason)
+        elif matched_record is not None and matched_candidate is not None:
+            fields, missing = map_record_to_fields(
+                matched_record, profile, qr_config, scanned_code=matched_candidate['value']
+            )
+            self.scanned_code = matched_candidate['value']
+            self._qr_last_queried_code = matched_candidate['value']
+            self.fields = fields
+            self.missing_fields = missing
+            self.conflict_fields = []
+            self.timings = {
+                'query_ms': matched_meta.get('query_ms', 0.0),
+                'total_ms': total_ms,
+            }
+            if fields and not missing:
+                self.phase, self.reason = 'waiting_entry', ''
+                self.ready_at = time.monotonic()
+            else:
+                self.phase, self.reason = 'exception', 'field_validation_failed'
+            self.history.record(cid, profile['id'], self.phase, self.fields, self.timings, self.reason)
+        else:
+            self.scanned_code = candidates[0]['value']
+            self.timings = {'total_ms': total_ms}
+            self.phase = 'exception'
+            self.reason = 'qr_api_failed' if last_error else 'qr_patient_not_found'
+            self.history.record(cid, profile['id'], 'exception', {}, self.timings, self.reason)
+
+        try:
+            atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+        except OSError:
+            pass
 
     def _ack_qr_wake(self, wake_id):
         if wake_id > 0 and self._qr_accepted_wake != wake_id:
@@ -849,6 +1021,13 @@ class IntakeController:
             self.phase = 'disabled'
             self.reason = 'recognition_disabled'
             return
+        if self.config.get('source_mode', 'ocr') == 'hid_scanner':
+            if self.phase in ('starting', 'disabled') or (self.phase == 'exception' and self.reason == 'camera_unavailable'):
+                self.phase = 'waiting_paper'
+                self.reason = ''
+            elif self.phase == 'waiting_paper' and self.reason == 'press_enter_to_recognize':
+                self.reason = ''
+            return
         if not camera_fresh:
             self.phase = 'exception'
             self.reason = 'camera_unavailable'
@@ -976,6 +1155,12 @@ class IntakeController:
     async def list_screen_devices(self):
         return await asyncio.to_thread(self.screen_guard.list_devices, self.config.get('screen_guard', {}))
 
+    async def list_hid_scanners(self):
+        return await asyncio.to_thread(
+            self.hid_scanner.list_devices,
+            self.config.get('hid_scanner', {}).get('device', 'auto'),
+        )
+
     async def grab_screen_frame(self, override_config=None):
         sg = self.config.get('screen_guard', {})
         if isinstance(override_config, dict):
@@ -1008,10 +1193,12 @@ class IntakeController:
         now = time.monotonic()
         if sequence <= self.last_button_sequence or not 0 <= now - pressed_at <= .75: return
         self.last_button_sequence = sequence
-        if (not self.config['enabled'] or not self.camera_ready or now - self.last_observed_at > .25 or
+        source_mode = self.config.get('source_mode', 'ocr')
+        needs_camera = source_mode != 'hid_scanner'
+        if (not self.config['enabled'] or (needs_camera and not self.camera_ready) or now - self.last_observed_at > .25 or
                 self.phase in ('entering', 'recognizing', 'starting', 'disabled')): return
         if self.phase == 'waiting_entry':
-            is_qr = self.config.get('source_mode', 'ocr') == 'qr_api'
+            is_qr = is_qr_query_mode(source_mode)
             if pressed_at < self.ready_at or now - self.last_observed_at > .25:
                 return
             if self._sg_checking:
@@ -1085,12 +1272,12 @@ class IntakeController:
             self.phase, self.reason = 'entering', ''
             self.publish_control()
             self.entry_task = asyncio.create_task(self.fill(profile, values, self.capture_id, guard))
-        elif self.config['mode'] == 'manual' and self.config.get('source_mode', 'ocr') == 'qr_api':
+        elif self.config['mode'] == 'manual' and source_mode == 'qr_api':
             if self.phase in ('waiting_paper', 'complete', 'exception'):
                 self._qr_manual_pending = True
                 self.phase, self.reason = 'recognizing', ''
                 self._maybe_schedule_qr_scan()
-        elif self.config['mode'] == 'manual' and not self.capture_id:
+        elif self.config['mode'] == 'manual' and source_mode == 'ocr' and not self.capture_id:
             self.trigger += 1
             self._manual_requested_at = now
             self.absent_since = None
@@ -1153,13 +1340,16 @@ class IntakeController:
 
     async def start(self, app=None):
         if self.sock: return
+        self._loop = asyncio.get_running_loop()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         path = self.run / 'button.sock'
         path.unlink(missing_ok=True)
         self.sock.bind(str(path))
         path.chmod(0o600)
         self.sock.setblocking(False)
-        asyncio.get_running_loop().add_reader(self.sock.fileno(), self.on_button)
+        self._loop.add_reader(self.sock.fileno(), self.on_button)
+        self.hid_scanner.start()
+        self._sync_hid_scanner()
         self.loop_task = asyncio.create_task(self.run_loop())
         if not self.config.get('preview_enabled', True):
             await self.sync_preview_service()
@@ -1184,9 +1374,13 @@ class IntakeController:
     async def close(self, app=None):
         if self._closed: return
         self._stopping = True
+        self.hid_scanner.stop()
         if self.entry_task and not self.entry_task.done():
             # An orderly service shutdown waits for the current filling; no automatic replay on restart.
             await self.entry_task
+        if self._hid_scan_task and not self._hid_scan_task.done():
+            self._hid_scan_task.cancel()
+            await asyncio.gather(self._hid_scan_task, return_exceptions=True)
         if self._qr_task and not self._qr_task.done():
             self._qr_task.cancel()
             await asyncio.gather(self._qr_task, return_exceptions=True)

@@ -39,6 +39,8 @@ ERROR_TITLES = {
     'qr_api_not_configured': '未配置查询接口',
     'qr_api_failed': '接口查询失败',
     'qr_patient_not_found': '未查到患者信息',
+    'hid_scanner_disconnected': '扫码枪未连接',
+    'hid_scanner_code_invalid': '条码格式不匹配',
 }
 CONFIRM_HINTS = {
     'usb_disconnected': '请连接电脑 USB 后再按键',
@@ -189,8 +191,20 @@ def render(status, size=(552, 368), field_page=0, now=None):
     title, accent, symbol, step = STATES.get(phase, STATES['starting'])
     reason = status.get('reason', '')
     confirming = phase == 'waiting_entry'
-    is_qr = status.get('source_mode') == 'qr_api'
-    if phase == 'waiting_paper' and reason == 'press_enter_to_recognize':
+    source_mode = status.get('source_mode', 'ocr')
+    is_qr = source_mode == 'qr_api'
+    is_hid_scanner = source_mode == 'hid_scanner'
+    if is_hid_scanner and phase == 'waiting_paper':
+        hs = status.get('hid_scanner') or {}
+        if hs.get('connection') == 'disconnected':
+            title, accent, symbol = '扫码枪未连接', '#f2ca79', 'alert'
+        else:
+            title, symbol = '请用扫码枪扫码', 'scan'
+    elif is_hid_scanner and phase == 'recognizing':
+        title = '扫码查询中'
+    elif is_hid_scanner and phase == 'complete':
+        title = '录入完成，可继续扫码'
+    elif phase == 'waiting_paper' and reason == 'press_enter_to_recognize':
         title, symbol = ('按键开始扫码' if is_qr else '按键开始识别'), 'confirm'
     elif is_qr and phase == 'waiting_paper':
         title, symbol = '等待扫描二维码', 'scan'
@@ -315,10 +329,25 @@ def png_preview(status, rotation=270):
     return output.getvalue()
 
 
+def detach_fbcon():
+    """Unbind kernel fbcon from /dev/fb0 so tty1 login prompts never overwrite the status screen."""
+    vt_root = Path('/sys/class/vtconsole')
+    if not vt_root.is_dir():
+        return
+    for console in sorted(vt_root.glob('vtcon*')):
+        try:
+            name = (console / 'name').read_text(encoding='utf-8', errors='replace').lower()
+            if 'frame buffer' in name:
+                (console / 'bind').write_text('0')
+        except OSError:
+            pass
+
+
 def main():
     import fcntl
-    # fbcon's blinking 8x16 cursor otherwise overwrites a rectangle of the
-    # application's framebuffer even while the console is routed to serial.
+    # Detach fbcon and disable blinking cursor so tty1 / login prompts can never
+    # overwrite the application's framebuffer pixels.
+    detach_fbcon()
     try: Path('/sys/class/graphics/fbcon/cursor_blink').write_text('0')
     except OSError: pass
     with open('/dev/fb0', 'r+b', buffering=0) as handle:
@@ -354,6 +383,7 @@ def main():
                 status.get('phase'),
                 status.get('reason'),
                 status.get('source_mode'),
+                (status.get('hid_scanner') or {}).get('connection'),
                 bool(status.get('enabled', True)),
                 tuple(required_values(status)),
                 address,

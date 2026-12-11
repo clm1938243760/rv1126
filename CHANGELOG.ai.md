@@ -1,18 +1,19 @@
 # RV1126B Gateway Changelog (AI Context Specification)
 
-Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.3.0` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
+Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.3.1` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
 
 ## 0. Version Index
 
 | Tag | SemVer | Date | Commit | Parent Baseline | Primary Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v1.3.0` | `1.3.0` | `2026-12-09` | `v1.3.0` | `7218099` (`v1.2.1`) | HDMI capture-card Screen Guard (`fullscreen` / `window` + `libscreen_match.so`), on-board screen Plan A+B live probe & top-right pill, Web UI standardization (`ScreenWorkbench`, `KeyPicker`, `HelpTip`, dynamic open tabs, separated OCR/QR configs), `NumLock` Alt+Hex Chinese input fix |
+| `v1.3.1` | `1.3.1` | `2026-12-11` | `v1.3.1` | `7647ea3` (`v1.3.0`) | 3rd parallel source mode `hid_scanner` (pure USB HID barcode scanner direct query, sharing `qr_api`/`qr_profile`/`screen_guard` with `qr_api`), `EV_LED` CapsLock/NumLock handshake reply under `EVIOCGRAB`, `fbcon` detach & `getty@tty1` disable preventing console login overlay on `/dev/fb0`, 3-way Web UI switcher + scanner device panel |
+| `v1.3.0` | `1.3.0` | `2026-12-09` | `7647ea3` | `7218099` (`v1.2.1`) | HDMI capture-card Screen Guard (`fullscreen` / `window` + `libscreen_match.so`), on-board screen Plan A+B live probe & top-right pill, Web UI standardization (`ScreenWorkbench`, `KeyPicker`, `HelpTip`, dynamic open tabs, separated OCR/QR configs), `NumLock` Alt+Hex Chinese input fix |
 | `v1.2.1` | `1.2.1` | `2026-12-09` | `85cf3f9` | `c188348` (`v1.2`) | Zero-unplug read-only FAT12/16/32 MSC extraction (`fat_reader.py`), torn-write & payload completeness guards, `zero_unplug_readonly: true`, `rebind_delay_seconds: 0.0`, Web MSC mode switch |
 | `v1.2` | `1.2.0` | `2026-12-04` | `c188348` | `e16217b` (`v1.1`) | Native RKNN+RGA+ZXing QR scan-to-query mode, Web QR config UI, `gender_branch` HID flow, MSC 5s rebind delay, self-contained `libZXing.so.3` offline zip |
 | `v1.1` | `1.1.0` | `2026-12-03` | `e16217b` | `7c92cd0` (`v1.0`) | HTTP `202` audited/multi-application handling + `select-application`, `205` stop-retry, `IsDoctorSelect` XML/UI toggle, Web camera preview switch |
 | `v1.0` | `1.0.0` | `2026-12-02` | `7c92cd0` | `93e5be5` | Terminal binding & `deviceCode` sync, `hospitalCode` header, retry XML refresh, FibroScan `.fibx` PDF extraction, Wi-Fi/hotspot fixes, fixed surname/given_name derived fields, MSC 2-3s latency tuning |
 
-Remotes synced through `v1.3.0`:
+Remotes synced through `v1.3.1`:
 - `origin`: `https://github.com/clm1938243760/rv1126.git`
 - `gitlab`: `https://gitlab.dev.jvlei.com/chenliming/vision-box-rv1126b.git`
 
@@ -23,6 +24,31 @@ Version bump touchpoints (keep all synchronized on release):
 - `src/gadget_msc_printer/terminal_register.py` (`DEFAULT_CLIENT_VERSION`)
 - `portal/portal/src/views/gateway/ConfigView.vue` (`regForm.client_version` placeholder/defaults)
 - `tests/test_release_version.py` (`application_version()`)
+
+---
+
+## 0.3 Release `v1.3.1` (`1.3.1`, Tag `v1.3.1`, 2026-12-11)
+
+### Pure USB HID Barcode Scanner Mode (`hid_scanner.py`, `intake/config.py`, `intake/controller.py`, `intake/web.py`)
+- Added `src/gadget_msc_printer/intake/hid_scanner.py` (`EvdevBarcodeAssembler`, `discover_hid_scanners`, `resolve_hid_scanner`, `HidScannerReader`):
+  - Pure-Python Linux `evdev` reader managed in-process by `IntakeController` (no extra systemd service required; hotplug reconnect every 1s; instant wakeup via pipe on mode/device change).
+  - Auto-discovers USB HID keyboard scanners via `/dev/input/by-id/*-event-kbd` and `/sys/class/input/event*` (`bustype=0003`), automatically excluding the physical confirmation button (`514c:8850` and `/run/rv1126b-gateway/button.json` resolved device).
+  - Opens `/dev/input/event*` with `O_RDWR` + `EVIOCGRAB` and writes `EV_LED` + `SYN_REPORT` replies for `KEY_CAPSLOCK`/`KEY_NUMLOCK`/`KEY_SCROLLLOCK` so scanners performing CapsLock LED handshakes (e.g. `2f50:0301 USBKey Chip USBKey Module`) never stall.
+  - Supports full US-QWERTY + Shift + CapsLock + Keypad + Backspace decoding, immediate flush on `KEY_ENTER`/`KEY_KPENTER`, and 350ms idle-flush fallback for suffix-less scanners.
+- Config & Mode Sharing (`src/gadget_msc_printer/intake/config.py`):
+  - `SOURCE_MODES = ('ocr', 'qr_api', 'hid_scanner')`, `QR_QUERY_SOURCE_MODES = ('qr_api', 'hid_scanner')`, `is_qr_query_mode()`.
+  - Added `hid_scanner: {'device': 'auto'}` section (backward-compatible with existing `recognition.json`).
+  - `active_mode_profile()` returns `qr_profile` for both `qr_api` and `hid_scanner`, sharing `qr_api` query settings, `qr_profile` fields/derived fields/actions, and `screen_guard`.
+- Controller & Web API (`src/gadget_msc_printer/intake/controller.py`, `intake/web.py`):
+  - `handle_hid_scanner_code()` runs immediate query via shared `extract_candidates()` + `qr_querier()` + `map_record_to_fields()` -> `waiting_entry`, overwriting any prior non-entering state with no camera cooldown; `observe()` and `press()` do not require `camera_fresh`/`camera_ready` in `hid_scanner` mode; `publish_control()` keeps `RECOGNITION_ENABLED=0` and `QR_SCAN_ENABLED=0`.
+  - `save_config()` allows switching `source_mode` and `hid_scanner` anytime while `phase != 'entering'`.
+  - Added `GET /api/recognition/hid-scanner/devices`; `snapshot()` publishes `hid_scanner` connection/device/scan metadata.
+- Small Screen & Framebuffer Console Fix (`src/gadget_msc_printer/intake/screen.py`, `scripts/install_rv1126b.py`):
+  - Added `hid_scanner` screen states (`请用扫码枪扫码`, `扫码枪未连接`, `扫码查询中`, `录入完成，可继续扫码`, `条码格式不匹配`).
+  - Added `detach_fbcon()` at startup in `screen.py` (unbinding `/sys/class/vtconsole/vtcon*` framebuffer console from `/dev/fb0`) and disabled `getty@tty1.service` in `install_rv1126b.py --activate` so `tty1` login prompts can never overwrite the status screen.
+- Web UI (`portal/portal/src/views/gateway/RecognitionView.vue`, `components/CameraPreview.vue`, `ConfigView.vue`):
+  - Upgraded top `获取方式` to 3 parallel radio buttons (`摄像头 OCR` / `摄像头轮询扫码` / `扫码枪直接扫码`), shared `扫码接口与字段` & `录入流程` tabs for both scan modes, and added live `HID 扫码枪状态` panel with device selector & refresh.
+- Tests: added `tests/test_hid_scanner.py` (8 cases); updated `tests/test_release_version.py` (`1.3.1`).
 
 ---
 

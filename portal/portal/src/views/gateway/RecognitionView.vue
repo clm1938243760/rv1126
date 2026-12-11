@@ -3,7 +3,7 @@
     <div class="page-heading">
       <div class="title-with-tip">
         <h1>识别录入</h1>
-        <HelpTip content="支持「摄像头 OCR」与「扫码查单」两种独立获取方式，字段与录入流程互不干扰，共用设备屏幕校验与 USB HID 键盘鼠标输出。" />
+        <HelpTip content="支持「摄像头 OCR」「摄像头轮询扫码」「扫码枪直接扫码」三种并列获取方式。两种扫码模式共用查询接口、字段映射与录入规则，三种模式共用设备屏幕校验与 USB HID 键盘鼠标输出。" />
       </div>
       <div class="page-actions">
         <el-button @click="load">刷新</el-button>
@@ -35,7 +35,8 @@
             @change="saveSourceMode"
           >
             <el-radio-button value="ocr">摄像头 OCR</el-radio-button>
-            <el-radio-button value="qr_api">扫码查单</el-radio-button>
+            <el-radio-button value="qr_api">摄像头轮询扫码</el-radio-button>
+            <el-radio-button value="hid_scanner">扫码枪直接扫码</el-radio-button>
           </el-radio-group>
         </label>
       </div>
@@ -48,9 +49,71 @@
     </section>
 
     <el-tabs v-if="draft" v-model="tab" class="recognition-tabs">
-      <el-tab-pane label="实时画面" name="live">
+      <el-tab-pane :label="isHidScannerMode ? '扫码枪状态' : '实时画面'" name="live">
         <section class="surface live-grid">
+          <div v-if="isHidScannerMode" class="hid-scanner-panel">
+            <div class="section-title">
+              <div class="title-with-tip">
+                <h2>HID 扫码枪状态</h2>
+                <HelpTip content="扫码枪扫到条码或二维码后立即触发接口查询并获取患者信息，不依赖摄像头，与「摄像头轮询扫码」共用查询设置、字段配置与录入规则。" />
+              </div>
+              <div class="inline-actions">
+                <el-tag :type="hidScannerTagType" effect="light" size="small">{{ hidScannerStatusText }}</el-tag>
+                <el-button size="small" :loading="hidScannerLoading" @click="loadHidScanners">刷新设备</el-button>
+              </div>
+            </div>
+
+            <div class="hid-scanner-device-row">
+              <span class="hid-scanner-label">扫码枪设备</span>
+              <el-select
+                :model-value="draft.hid_scanner?.device || 'auto'"
+                size="small"
+                :disabled="status.phase === 'entering'"
+                class="hid-scanner-select"
+                @change="saveHidScannerDevice"
+              >
+                <el-option label="自动检测（推荐，自动排除确认键）" value="auto" />
+                <el-option
+                  v-for="dev in hidScannerDevices"
+                  :key="dev.by_id || dev.path"
+                  :label="`${dev.name} (${dev.path})`"
+                  :value="dev.by_id || dev.path"
+                />
+              </el-select>
+            </div>
+
+            <div class="hid-scanner-meta">
+              <div class="hid-meta-item">
+                <span class="muted-text">当前设备</span>
+                <strong>{{ status.hid_scanner?.device_name || "未连接" }}</strong>
+                <code v-if="status.hid_scanner?.device" class="field-path-sub">{{ status.hid_scanner.device }}</code>
+              </div>
+              <div class="hid-meta-item">
+                <span class="muted-text">最近扫码</span>
+                <strong>{{ status.hid_scanner?.last_code || "暂无扫码记录" }}</strong>
+                <span v-if="status.hid_scanner?.scan_count" class="muted-text">累计 {{ status.hid_scanner.scan_count }} 次</span>
+              </div>
+            </div>
+
+            <el-alert
+              v-if="status.hid_scanner?.connection === 'disconnected'"
+              :title="status.hid_scanner?.error || '未检测到 USB HID 扫码枪，请检查扫码枪 USB 连接'"
+              type="warning"
+              :closable="false"
+              show-icon
+              class="live-alert"
+            />
+            <el-alert
+              v-else
+              title="扫码枪已就绪：直接扫描患者条码或二维码即可自动查询，核对无误后按确认键录入。"
+              type="info"
+              :closable="false"
+              show-icon
+              class="live-alert"
+            />
+          </div>
           <CameraPreview
+            v-else
             :rotation="draft.preview_rotation"
             :live="status"
             :active="tab === 'live'"
@@ -62,9 +125,11 @@
                 <h2>本次{{ isQrMode ? "扫码" : "识别" }}结果</h2>
                 <HelpTip
                   :content="
-                    isQrMode
-                      ? '绿色框为识别到的二维码 / 条形码。查到患者信息后按设备 Enter 录入；如需换人可点击「重新扫码」。'
-                      : '青色为纸张边界，黄色为实际 OCR 区域，粉色为文字框。识别通过后按设备 Enter 录入，取走纸张将取消本次结果。'
+                    isHidScannerMode
+                      ? '扫码枪输入后立即调用共享查询接口获取患者信息，核对无误后按设备 Enter 录入；再次扫码将直接覆盖本次结果。'
+                      : isCameraQrMode
+                        ? '绿色框为识别到的二维码 / 条形码。查到患者信息后按设备 Enter 录入；如需换人可点击「重新扫码」。'
+                        : '青色为纸张边界，黄色为实际 OCR 区域，粉色为文字框。识别通过后按设备 Enter 录入，取走纸张将取消本次结果。'
                   "
                 />
               </div>
@@ -116,16 +181,19 @@
           </div>
           <el-form label-position="top" :disabled="busy">
             <div class="settings-grid">
-              <el-form-item label="触发方式">
+              <el-form-item v-if="!isHidScannerMode" label="触发方式">
                 <el-select v-model="draft.mode">
-                  <el-option :label="isQrMode ? '自动：画面出现二维码自动查询' : '自动：纸张稳定后自动识别'" value="auto" />
-                  <el-option :label="isQrMode ? '手动：按 Enter 扫码并查询' : '手动：按 Enter 检测并识别'" value="manual" />
+                  <el-option :label="isCameraQrMode ? '自动：画面出现二维码自动查询' : '自动：纸张稳定后自动识别'" value="auto" />
+                  <el-option :label="isCameraQrMode ? '手动：按 Enter 扫码并查询' : '手动：按 Enter 检测并识别'" value="manual" />
                 </el-select>
               </el-form-item>
-              <el-form-item label="取走确认时间（秒）">
+              <el-form-item v-else label="触发方式">
+                <el-input model-value="扫码即查（扫码枪输入后立即查询）" disabled />
+              </el-form-item>
+              <el-form-item v-if="!isHidScannerMode" label="取走确认时间（秒）">
                 <el-input-number v-model="draft.removal_seconds" :min="0.1" :max="5" :step="0.1" controls-position="right" />
               </el-form-item>
-              <el-form-item label="预览旋转">
+              <el-form-item v-if="!isHidScannerMode" label="预览旋转">
                 <el-select v-model="draft.preview_rotation">
                   <el-option v-for="r in rotations" :key="r" :label="`${r}°`" :value="r" />
                 </el-select>
@@ -324,8 +392,8 @@
         <section class="surface" v-if="draft.qr_api">
           <div class="surface-heading">
             <div class="title-with-tip">
-              <h2>扫码查询接口</h2>
-              <HelpTip content="扫码得到患者 ID 或检查单号后调用此接口获取患者信息。接口字段与下方「扫码字段」独立维护，不影响 OCR 配置。" />
+              <h2>扫码查询接口（摄像头扫码 / 扫码枪共用）</h2>
+              <HelpTip content="摄像头轮询扫码与扫码枪直接扫码共用此查询接口、下方字段映射与录入流程，与摄像头 OCR 配置完全隔离。" />
             </div>
           </div>
           <el-form label-position="top" :disabled="busy" class="qr-basic-form">
@@ -402,7 +470,7 @@
               @keyup.enter="runQrDirectTest"
             />
             <el-button size="small" type="primary" :loading="qrTesting" @click="runQrDirectTest">测试查询</el-button>
-            <el-button size="small" plain :loading="qrTesting" @click="runQrTest">画面扫码测试</el-button>
+            <el-button v-if="isCameraQrMode" size="small" plain :loading="qrTesting" @click="runQrTest">画面扫码测试</el-button>
           </div>
 
           <div v-if="qrTestResult" class="qr-test-result">
@@ -591,8 +659,8 @@
         <section class="surface">
           <div class="surface-heading">
             <div class="title-with-tip">
-              <h2>{{ isQrMode ? "扫码录入动作" : `OCR 录入动作 · ${activeModeProfile.name}` }}</h2>
-              <HelpTip content="OCR 与扫码模式的录入步骤彼此独立。注意：「填写字段」本身已内置点击聚焦与 Ctrl+A 全选覆盖，无需在前面重复添加同坐标的「点击」步骤。未获取到的选填字段自动跳过；转字母仅改变录入文本，不改变识别结果。" />
+              <h2>{{ isQrMode ? "扫码录入动作（摄像头扫码 / 扫码枪共用）" : `OCR 录入动作 · ${activeModeProfile.name}` }}</h2>
+              <HelpTip content="摄像头轮询扫码与扫码枪直接扫码共用同一套录入步骤，与 OCR 模式彼此独立。注意：「填写字段」本身已内置点击聚焦与 Ctrl+A 全选覆盖，无需在前面重复添加同坐标的「点击」步骤。未获取到的选填字段自动跳过；转字母仅改变录入文本，不改变识别结果。" />
             </div>
             <div class="inline-actions">
               <el-button size="small" :disabled="busy" @click="copyActionsFromOtherMode">
@@ -901,6 +969,8 @@ const qrTestParamMode = ref("");
 const qrFieldFilter = ref("");
 const qrOnlyNonEmpty = ref(true);
 const qrAdvancedOpen = ref([]);
+const hidScannerDevices = ref([]);
+const hidScannerLoading = ref(false);
 
 const rotations = [0, 90, 180, 270];
 const regionLabels = { left: "左", top: "上", right: "右", bottom: "下" };
@@ -940,6 +1010,8 @@ const reasons = {
   qr_api_not_configured: "未配置扫码查询接口地址",
   qr_api_failed: "扫码接口查询失败，请检查网络或配置",
   qr_patient_not_found: "接口未查到对应患者信息",
+  hid_scanner_disconnected: "未检测到 USB HID 扫码枪，请检查连接",
+  hid_scanner_code_invalid: "扫码枪内容未匹配码值提取规则",
   source_mode_changed: "信息获取方式已切换",
   qr_reset: "已重置，请重新扫码",
   screen_mismatch: "当前设备屏幕与基准画面不匹配",
@@ -994,6 +1066,10 @@ const defaultScreenGuard = () => ({
   anchors: []
 });
 
+const defaultHidScanner = () => ({
+  device: "auto"
+});
+
 const API_FIELD_LABELS = {
   patientName: "姓名", patientId: "患者 ID", sex: "性别", gender: "性别", age: "年龄",
   ageUnit: "年龄单位", birthday: "出生日期", birthDate: "出生日期", phone: "电话", mobile: "电话",
@@ -1031,10 +1107,27 @@ const DEFAULT_API_PATH_BY_KEY = {
 };
 
 const busy = computed(() => ["recognizing", "waiting_entry", "entering"].includes(status.value.phase));
-const isQrMode = computed(() => (draft.value?.source_mode || "ocr") === "qr_api");
+const isCameraQrMode = computed(() => (draft.value?.source_mode || "ocr") === "qr_api");
+const isHidScannerMode = computed(() => (draft.value?.source_mode || "ocr") === "hid_scanner");
+const isQrMode = computed(() => isCameraQrMode.value || isHidScannerMode.value);
 const ocrProfile = computed(() => draft.value?.profiles?.find((p) => p.id === draft.value.active_profile) || null);
 const qrProfile = computed(() => draft.value?.qr_profile || null);
 const activeModeProfile = computed(() => (isQrMode.value ? qrProfile.value : ocrProfile.value));
+
+const hidScannerTagType = computed(() => {
+  const conn = status.value?.hid_scanner?.connection;
+  if (conn === "connected") return "success";
+  if (conn === "disconnected") return "warning";
+  return "info";
+});
+
+const hidScannerStatusText = computed(() => {
+  const conn = status.value?.hid_scanner?.connection;
+  if (conn === "connected") return "已连接";
+  if (conn === "disconnected") return "未连接";
+  if (conn === "idle") return "待机";
+  return "未启动";
+});
 
 const allFields = computed(() =>
   [...(activeModeProfile.value?.fields || []), ...(activeModeProfile.value?.derived_fields || [])].filter((f) => f.enabled !== false)
@@ -1042,7 +1135,14 @@ const allFields = computed(() =>
 
 const phaseLabel = computed(() => {
   const phase = status.value.phase;
-  if ((status.value.source_mode || draft.value?.source_mode) === "qr_api") {
+  const sm = status.value.source_mode || draft.value?.source_mode || "ocr";
+  if (sm === "hid_scanner") {
+    if (phase === "waiting_paper") {
+      return status.value?.hid_scanner?.connection === "disconnected" ? "扫码枪未连接" : "等待扫码枪扫码";
+    }
+    if (phase === "recognizing") return "扫码查询中";
+    if (phase === "complete") return "录入完成，可继续扫码";
+  } else if (sm === "qr_api") {
     if (phase === "waiting_paper") return "等待扫码";
     if (phase === "recognizing") return "扫码查询中";
   }
@@ -1307,7 +1407,7 @@ function actionPreviewText(action) {
 
 function normalizeDraft(config) {
   config.preview_enabled = config.preview_enabled !== false;
-  config.source_mode = config.source_mode === "qr_api" ? "qr_api" : "ocr";
+  config.source_mode = ["ocr", "qr_api", "hid_scanner"].includes(config.source_mode) ? config.source_mode : "ocr";
   config.qr_api = { ...defaultQrApi(), ...(config.qr_api || {}), field_mapping: { ...((config.qr_api && config.qr_api.field_mapping) || {}) } };
   config.qr_profile = config.qr_profile
     ? {
@@ -1322,6 +1422,10 @@ function normalizeDraft(config) {
     ...defaultScreenGuard(),
     ...(config.screen_guard || {}),
     anchors: Array.isArray(config.screen_guard?.anchors) ? config.screen_guard.anchors : []
+  };
+  config.hid_scanner = {
+    ...defaultHidScanner(),
+    ...(config.hid_scanner || {})
   };
   config.profiles.forEach((p) =>
     p.fields.forEach((f) => {
@@ -1342,7 +1446,7 @@ async function load() {
     draft.value = normalizeDraft(c.data.config);
     status.value = s.data;
     syncTabToMode();
-    await loadHistory();
+    await Promise.all([loadHistory(), loadHidScanners()]);
   } catch (e) {
     ElMessage.error(errorMessage(e));
   } finally {
@@ -1404,6 +1508,12 @@ async function savePreviewSwitch() {
   }
 }
 
+const SOURCE_MODE_LABELS = {
+  ocr: "摄像头 OCR",
+  qr_api: "摄像头轮询扫码",
+  hid_scanner: "扫码枪直接扫码"
+};
+
 async function saveSourceMode(nextMode) {
   const previous = draft.value.source_mode;
   draft.value.source_mode = nextMode;
@@ -1412,10 +1522,39 @@ async function saveSourceMode(nextMode) {
     const r = await api.get("/api/recognition/config");
     r.data.config.source_mode = nextMode;
     await api.put("/api/recognition/config", r.data.config);
-    ElMessage.success(nextMode === "qr_api" ? "已切换为：扫码查单" : "已切换为：摄像头 OCR");
+    if (nextMode === "hid_scanner") {
+      loadHidScanners();
+    }
+    ElMessage.success(`已切换为：${SOURCE_MODE_LABELS[nextMode] || nextMode}`);
   } catch (e) {
     draft.value.source_mode = previous;
     syncTabToMode();
+    ElMessage.error(errorMessage(e));
+  }
+}
+
+async function loadHidScanners() {
+  hidScannerLoading.value = true;
+  try {
+    const { data } = await api.get("/api/recognition/hid-scanner/devices");
+    hidScannerDevices.value = Array.isArray(data.devices) ? data.devices : [];
+  } catch {
+    // ignore when endpoint is unavailable
+  } finally {
+    hidScannerLoading.value = false;
+  }
+}
+
+async function saveHidScannerDevice(nextDevice) {
+  const previous = draft.value.hid_scanner?.device || "auto";
+  draft.value.hid_scanner = { ...(draft.value.hid_scanner || defaultHidScanner()), device: nextDevice || "auto" };
+  try {
+    const r = await api.get("/api/recognition/config");
+    r.data.config.hid_scanner = { ...(r.data.config.hid_scanner || defaultHidScanner()), device: nextDevice || "auto" };
+    await api.put("/api/recognition/config", r.data.config);
+    ElMessage.success("扫码枪设备已更新");
+  } catch (e) {
+    draft.value.hid_scanner.device = previous;
     ElMessage.error(errorMessage(e));
   }
 }
@@ -1866,6 +2005,53 @@ onUnmounted(() => clearInterval(timer));
 
 .live-alert {
   margin-top: 12px;
+}
+
+.hid-scanner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid #e4eaf0;
+  border-radius: 6px;
+  background: #fafcfe;
+  min-width: 0;
+}
+
+.hid-scanner-device-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hid-scanner-label {
+  font-size: 13px;
+  color: #35465a;
+  white-space: nowrap;
+}
+
+.hid-scanner-select {
+  flex: 1;
+  min-width: 220px;
+}
+
+.hid-scanner-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.hid-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid #e8eef4;
+  border-radius: 5px;
+  background: #fff;
+  font-size: 13px;
+  word-break: break-all;
 }
 
 .settings-grid {

@@ -70,6 +70,10 @@ def install(application):
         data = await controller.list_screen_devices()
         return web.json_response({'ok': True, **data})
 
+    async def hid_scanner_devices(request):
+        data = await controller.list_hid_scanners()
+        return web.json_response({'ok': True, **data})
+
     async def screen_guard_frame(request):
         device = str(request.query.get('device') or '').strip()
         override = {'device': device} if device else None
@@ -167,6 +171,7 @@ def install(application):
         web.post('/api/recognition/qr-test', qr_test),
         web.post('/api/recognition/qr-reset', qr_reset),
         web.get('/api/recognition/screen-guard/devices', screen_guard_devices),
+        web.get('/api/recognition/hid-scanner/devices', hid_scanner_devices),
         web.get('/api/recognition/screen-guard/frame', screen_guard_frame),
         web.post('/api/recognition/screen-guard/capture-template', screen_guard_capture_template),
         web.get('/api/recognition/screen-guard/template', screen_guard_template),

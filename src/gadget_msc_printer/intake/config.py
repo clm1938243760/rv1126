@@ -13,6 +13,12 @@ CONFIG_PATH = Path(os.environ.get('INTAKE_CONFIG', '/etc/gadget-msc-printer/reco
 RUN = Path(os.environ.get('INTAKE_RUN', '/run/rv1126b-gateway'))
 KEY = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,63}$')
 BUSY = {'recognizing', 'waiting_entry', 'entering'}
+SOURCE_MODES = ('ocr', 'qr_api', 'hid_scanner')
+QR_QUERY_SOURCE_MODES = ('qr_api', 'hid_scanner')
+
+
+def is_qr_query_mode(source_mode: str | None) -> bool:
+    return str(source_mode or 'ocr') in QR_QUERY_SOURCE_MODES
 DEFAULT_NAME_SPLIT_FIELDS = (
     {'field_key': 'patient_surname', 'label': '姓', 'source': 'patient_name',
      'operation': 'surname', 'enabled': True, 'required': False},
@@ -104,6 +110,9 @@ def defaults():
             'template_updated_at': 0,
             'anchors': [],
         },
+        'hid_scanner': {
+            'device': 'auto',
+        },
         'hid': {'screen_width': 1920, 'screen_height': 1080, 'action_delay_ms': 150,
                 'start_delay_ms': 300, 'non_ascii_mode': 'alt_numpad_hex'},
         'profiles': [{
@@ -193,7 +202,7 @@ def validate(payload):
     for key in ('enabled', 'report_enabled', 'preview_enabled'):
         if type(value[key]) is not bool: raise ValueError('业务开关必须为布尔值')
     if value['mode'] not in ('auto', 'manual'): raise ValueError('识别模式无效')
-    if value['source_mode'] not in ('ocr', 'qr_api'): raise ValueError('信息获取方式无效')
+    if value['source_mode'] not in SOURCE_MODES: raise ValueError('信息获取方式无效')
     number(value['removal_seconds'], '移除确认时间', 0.1, 5)
     for key in ('preview_rotation', 'display_rotation'):
         if type(value[key]) is not int or value[key] not in (0, 90, 180, 270): raise ValueError('旋转角度无效')
@@ -439,6 +448,18 @@ def validate(payload):
             raise ValueError('屏幕锚点超出模板画面边界')
     if sg['enabled'] and not anchors:
         raise ValueError('启用屏幕画面门禁前请至少框选 1 个锚点')
+
+    hs = value['hid_scanner']
+    if not isinstance(hs, dict):
+        raise ValueError('扫码枪配置无效')
+    default_hs = defaults()['hid_scanner']
+    if set(hs) - set(default_hs):
+        raise ValueError('扫码枪存在未知配置项')
+    for key, fallback in default_hs.items():
+        hs.setdefault(key, copy.deepcopy(fallback))
+    if not isinstance(hs['device'], str) or len(hs['device'].strip()) > 256:
+        raise ValueError('扫码枪设备路径无效')
+    hs['device'] = hs['device'].strip() or 'auto'
     return value
 
 
@@ -452,7 +473,7 @@ class ConfigStore:
     def save(self, payload):
         value = validate(payload)
         previous = self.load()
-        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'qr_profile', 'hid', 'mode', 'source_mode', 'qr_api', 'screen_guard'))
+        changed = any(value[key] != previous[key] for key in ('active_profile', 'profiles', 'qr_profile', 'hid', 'mode', 'source_mode', 'qr_api', 'screen_guard', 'hid_scanner'))
         value['schema_revision'] = previous['schema_revision'] + int(changed)
         atomic_write_text(self.path, json.dumps(value, ensure_ascii=False, indent=2) + '\n', 0o600)
         return value
@@ -467,7 +488,7 @@ def active_qr_profile(config):
 
 
 def active_mode_profile(config):
-    if config.get('source_mode', 'ocr') == 'qr_api':
+    if is_qr_query_mode(config.get('source_mode', 'ocr')):
         return active_qr_profile(config)
     return active_profile(config)
 
