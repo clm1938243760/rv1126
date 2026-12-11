@@ -272,20 +272,22 @@ class PhysicalPrintWorker:
     async def run(self) -> None:
         await asyncio.to_thread(self.initialize_baseline)
         while not self._stop.is_set():
+            wait_seconds = max(0.5, float(self.config.poll_interval_seconds))
             try:
-                from .intake.config import report_enabled
-                if not report_enabled():
-                    await asyncio.sleep(1)
-                    continue
-                await asyncio.to_thread(self.scan_once)
-                await asyncio.to_thread(self.process_ready)
+                if not self.config.enabled:
+                    wait_seconds = 5.0
+                else:
+                    from .intake.config import report_enabled
+                    if not report_enabled():
+                        wait_seconds = 1.0
+                    else:
+                        await asyncio.to_thread(self.scan_once)
+                        await asyncio.to_thread(self.process_ready)
             except Exception:
                 LOGGER.exception("physical print cycle failed")
             self._wake.clear()
             try:
-                await asyncio.wait_for(
-                    self._wake.wait(), timeout=max(0.5, self.config.poll_interval_seconds)
-                )
+                await asyncio.wait_for(self._wake.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:
                 pass
 

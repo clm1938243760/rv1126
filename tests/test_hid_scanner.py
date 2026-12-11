@@ -337,6 +337,51 @@ class HidScannerConfigAndControllerTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_sync_camera_service_stops_camera_in_hid_scanner_mode_and_restores_on_switch(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg_path = root / 'config.yaml'
+                data_dir = root / 'data'
+                run_dir = root / 'run'
+                data_dir.mkdir()
+                app_cfg = AppConfig()
+                app_cfg.runtime.data_dir = str(data_dir)
+                save_config(cfg_path, app_cfg)
+
+                store = ConfigStore(root / 'recognition.json')
+                rec = defaults()
+                rec['source_mode'] = 'hid_scanner'
+                rec['preview_enabled'] = False
+                store.save(rec)
+
+                controller = IntakeController(cfg_path, data_dir, run=run_dir, store=store)
+                calls = []
+
+                async def fake_systemctl(action, *units):
+                    calls.append((action, units))
+
+                controller._run_systemctl = fake_systemctl
+                await controller.sync_camera_service()
+                self.assertEqual(calls, [('stop', ('rv1126b-gateway-preview.service', 'rv1126b-gateway-camera.service'))])
+
+                calls.clear()
+                updated = copy.deepcopy(controller.config)
+                updated['source_mode'] = 'qr_api'
+                updated['preview_enabled'] = True
+                controller.save_config(updated)
+                await controller.sync_camera_service()
+                self.assertEqual(
+                    calls,
+                    [
+                        ('start', ('rv1126b-gateway-camera.service',)),
+                        ('start', ('rv1126b-gateway-preview.service',)),
+                    ],
+                )
+                await controller.close()
+
+        asyncio.run(scenario())
+
 
 if __name__ == '__main__':
     unittest.main()

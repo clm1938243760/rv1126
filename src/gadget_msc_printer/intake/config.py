@@ -493,8 +493,24 @@ def active_mode_profile(config):
     return active_profile(config)
 
 
+_REPORT_ENABLED_CACHE: tuple[str, int, int, bool] | None = None
+
+
 def report_enabled():
     # Existing H618 processes retain their behavior when no merged-project config is installed.
-    if not CONFIG_PATH.exists(): return True
-    try: return ConfigStore().load()['report_enabled']
-    except (OSError, ValueError): return False
+    global _REPORT_ENABLED_CACHE
+    try:
+        stat = CONFIG_PATH.stat()
+    except OSError:
+        _REPORT_ENABLED_CACHE = None
+        return True
+    key_path = str(CONFIG_PATH)
+    cached = _REPORT_ENABLED_CACHE
+    if cached is not None and cached[0] == key_path and cached[1] == stat.st_mtime_ns and cached[2] == stat.st_size:
+        return cached[3]
+    try:
+        value = bool(ConfigStore(CONFIG_PATH).load()['report_enabled'])
+    except (OSError, ValueError):
+        value = False
+    _REPORT_ENABLED_CACHE = (key_path, stat.st_mtime_ns, stat.st_size, value)
+    return value

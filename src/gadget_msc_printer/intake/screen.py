@@ -364,6 +364,13 @@ def main():
         address = ''
         previous_confirmation = None
         page_started = time.monotonic()
+        config_store = ConfigStore()
+        config_mtime = None
+        rotation = config_store.load()['display_rotation']
+        try:
+            config_mtime = config_store.path.stat().st_mtime_ns
+        except OSError:
+            config_mtime = None
         while True:
             status = read_json(RUN / 'status.json', {})
             now = time.time()
@@ -373,7 +380,13 @@ def main():
                 address = board_ip()
                 next_ip = time.monotonic() + 15
             status['ip_address'] = address
-            rotation = ConfigStore().load()['display_rotation']
+            try:
+                current_mtime = config_store.path.stat().st_mtime_ns
+            except OSError:
+                current_mtime = None
+            if current_mtime != config_mtime:
+                config_mtime = current_mtime
+                rotation = config_store.load()['display_rotation']
             confirmation = status.get('capture_id') if status.get('phase') == 'waiting_entry' else None
             if confirmation != previous_confirmation:
                 page_started = time.monotonic()
@@ -402,7 +415,7 @@ def main():
                         handle.write(raw[row * width * 4:(row + 1) * width * 4])
                     previous = raw
                 previous_key = render_key
-            time.sleep(.1)
+            time.sleep(.2)
 
 
 if __name__ == '__main__': main()

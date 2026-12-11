@@ -22,10 +22,13 @@ def install(application):
 
     async def config_put(request):
         previous_preview = getattr(controller, 'config', {}).get('preview_enabled', True)
+        previous_source = getattr(controller, 'config', {}).get('source_mode', 'ocr')
         try: value = controller.save_config(await request.json())
         except (ValueError, TypeError, KeyError) as exc: return web.json_response({'ok': False, 'error': str(exc)}, status=400)
         except RuntimeError as exc: return web.json_response({'ok': False, 'error': str(exc)}, status=409)
-        if value.get('preview_enabled', True) != previous_preview and hasattr(controller, 'sync_preview_service'):
+        if value.get('source_mode', 'ocr') != previous_source and hasattr(controller, 'sync_camera_service'):
+            await controller.sync_camera_service()
+        elif value.get('preview_enabled', True) != previous_preview and hasattr(controller, 'sync_preview_service'):
             await controller.sync_preview_service()
         return web.json_response({'ok': True, 'config': value})
 

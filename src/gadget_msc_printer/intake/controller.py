@@ -32,6 +32,11 @@ from .qr_query import (
 from .screen_guard import ScreenGuardManager, apply_action_offset
 
 LOGGER = logging.getLogger(__name__)
+LOOP_INTERVAL_SECONDS = 0.2
+OBSERVE_STALE_SECONDS = 0.6
+STATUS_HEARTBEAT_SECONDS = 1.0
+CAMERA_SERVICE = 'rv1126b-gateway-camera.service'
+PREVIEW_SERVICE = 'rv1126b-gateway-preview.service'
 
 
 def read_json(path, default=None):
@@ -118,6 +123,12 @@ class IntakeController:
         self.qr_decoder = decode_codes_from_jpeg
         self.qr_querier = query_api_for_code
         self._loop = None
+        self._service_lock = None
+        self._camera_settle_task = None
+        self._last_status_payload = None
+        self._last_status_write_at = 0.0
+        self._button_cache_stamp = None
+        self._button_cache_value = {}
         self._hid_scan_task = None
         self._hid_scan_seq = 0
         self.hid_scanner = HidScannerReader(
@@ -183,6 +194,20 @@ class IntakeController:
             atomic_write_text(self.run / 'camera.env', text, 0o600)
             self._control_text = text
 
+    def _read_button_status(self):
+        path = self.run / 'button.json'
+        try:
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            self._button_cache_stamp = None
+            self._button_cache_value = {}
+            return {}
+        if stamp != self._button_cache_stamp:
+            self._button_cache_value = read_json(path, {})
+            self._button_cache_stamp = stamp
+        return copy.deepcopy(self._button_cache_value)
+
     def _update_qr_scanning_state(self):
         qr_mode = self.config.get('source_mode', 'ocr') == 'qr_api'
         can_scan = qr_mode and bool(self.config['enabled']) and self.camera_ready and self.phase not in ('disabled', 'entering')
@@ -236,7 +261,7 @@ class IntakeController:
             'frame_size': self.live.get('frame_size', {}),
             'preview_enabled': self.config['preview_enabled'],
             'preview_rotation': self.config['preview_rotation'], 'updated_at': time.time(),
-            'button': read_json(self.run / 'button.json', {}),
+            'button': self._read_button_status(),
             'hid_scanner': self.hid_scanner.status(),
             'screen_guard': copy.deepcopy(self.screen_guard.last_result),
             'screen_guard_enabled': bool(self.config.get('screen_guard', {}).get('enabled', False)),
@@ -285,24 +310,70 @@ class IntakeController:
         self.publish_control()
         return self.config
 
-    async def sync_preview_service(self):
-        if os.name != 'posix' or not Path('/etc/systemd/system/rv1126b-gateway-preview.service').exists():
+    def _get_service_lock(self):
+        if self._service_lock is None:
+            self._service_lock = asyncio.Lock()
+        return self._service_lock
+
+    async def _run_systemctl(self, action, *units):
+        if os.name != 'posix':
+            return
+        existing = [u for u in units if Path('/etc/systemd/system', u).exists()]
+        if not existing:
             return
         systemctl = shutil.which('systemctl')
         if not systemctl:
             return
-        action = 'start' if self.config.get('preview_enabled', True) else 'stop'
         try:
             proc = await asyncio.create_subprocess_exec(
-                systemctl, action, 'rv1126b-gateway-preview.service',
+                systemctl, action, *existing,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
             if proc.returncode != 0:
-                LOGGER.warning('preview service %s failed: %s', action, stderr.decode('utf-8', 'replace').strip())
+                LOGGER.warning('systemd %s %s failed: %s', action, ','.join(existing), stderr.decode('utf-8', 'replace').strip())
         except Exception as exc:
-            LOGGER.warning('preview service %s skipped: %s', action, exc)
+            LOGGER.warning('systemd %s %s skipped: %s', action, ','.join(existing), exc)
+
+    async def sync_camera_service(self):
+        async with self._get_service_lock():
+            uses_camera = self.config.get('source_mode', 'ocr') != 'hid_scanner'
+            if not uses_camera:
+                await self._run_systemctl('stop', PREVIEW_SERVICE, CAMERA_SERVICE)
+                return
+            await self._run_systemctl('start', CAMERA_SERVICE)
+            preview_action = 'start' if self.config.get('preview_enabled', True) else 'stop'
+            await self._run_systemctl(preview_action, PREVIEW_SERVICE)
+
+    async def sync_preview_service(self):
+        async with self._get_service_lock():
+            if self.config.get('source_mode', 'ocr') == 'hid_scanner':
+                await self._run_systemctl('stop', PREVIEW_SERVICE)
+                return
+            action = 'start' if self.config.get('preview_enabled', True) else 'stop'
+            await self._run_systemctl(action, PREVIEW_SERVICE)
+
+    async def _settle_camera_on_startup(self):
+        try:
+            await asyncio.sleep(3.0)
+            if not self._stopping and self.config.get('source_mode', 'ocr') == 'hid_scanner':
+                await self.sync_camera_service()
+        except asyncio.CancelledError:
+            pass
+
+    def _write_status_if_needed(self, *, force=False):
+        snap = self.snapshot()
+        comparable = {k: v for k, v in snap.items() if k != 'updated_at'}
+        for nested in ('button', 'hid_scanner', 'screen_guard_live'):
+            if isinstance(comparable.get(nested), dict):
+                comparable[nested] = {k: v for k, v in comparable[nested].items() if k != 'updated_at'}
+        now = time.monotonic()
+        if not force and comparable == self._last_status_payload and (now - self._last_status_write_at) < STATUS_HEARTBEAT_SECONDS:
+            return
+        atomic_write_text(self.run / 'status.json', json.dumps(snap, ensure_ascii=False), 0o600)
+        self._last_status_payload = comparable
+        self._last_status_write_at = now
 
     def invalidate(self, reason='paper_removed'):
         if self.capture_id:
@@ -1195,11 +1266,11 @@ class IntakeController:
         self.last_button_sequence = sequence
         source_mode = self.config.get('source_mode', 'ocr')
         needs_camera = source_mode != 'hid_scanner'
-        if (not self.config['enabled'] or (needs_camera and not self.camera_ready) or now - self.last_observed_at > .25 or
+        if (not self.config['enabled'] or (needs_camera and not self.camera_ready) or now - self.last_observed_at > OBSERVE_STALE_SECONDS or
                 self.phase in ('entering', 'recognizing', 'starting', 'disabled')): return
         if self.phase == 'waiting_entry':
             is_qr = is_qr_query_mode(source_mode)
-            if pressed_at < self.ready_at or now - self.last_observed_at > .25:
+            if pressed_at < self.ready_at or now - self.last_observed_at > OBSERVE_STALE_SECONDS:
                 return
             if self._sg_checking:
                 return
@@ -1351,30 +1422,39 @@ class IntakeController:
         self.hid_scanner.start()
         self._sync_hid_scanner()
         self.loop_task = asyncio.create_task(self.run_loop())
-        if not self.config.get('preview_enabled', True):
+        if self.config.get('source_mode', 'ocr') == 'hid_scanner':
+            await self.sync_camera_service()
+            self._camera_settle_task = asyncio.create_task(self._settle_camera_on_startup())
+        elif not self.config.get('preview_enabled', True):
             await self.sync_preview_service()
 
     async def run_loop(self):
         while not self._stopping:
             try:
-                native = read_json(self.run / 'native-status.json', {})
-                live = read_json(self.run / 'live-detection.json', {})
-                result = read_json(self.run / 'structured-result.json', {})
-                try: fresh = time.time() - (self.run / 'live-detection.json').stat().st_mtime < 1.0
-                except OSError: fresh = False
-                self.observe(native, live, result, camera_fresh=fresh)
-                self._maybe_schedule_qr_scan()
+                if self.config.get('source_mode', 'ocr') == 'hid_scanner':
+                    self.observe({}, {}, {}, camera_fresh=False)
+                else:
+                    native = read_json(self.run / 'native-status.json', {})
+                    live = read_json(self.run / 'live-detection.json', {})
+                    result = read_json(self.run / 'structured-result.json', {})
+                    try: fresh = time.time() - (self.run / 'live-detection.json').stat().st_mtime < 1.0
+                    except OSError: fresh = False
+                    self.observe(native, live, result, camera_fresh=fresh)
+                    self._maybe_schedule_qr_scan()
                 self._maybe_schedule_screen_guard_probe()
                 self.publish_control()
-                atomic_write_text(self.run / 'status.json', json.dumps(self.snapshot(), ensure_ascii=False), 0o600)
+                self._write_status_if_needed()
             except Exception as exc:
                 LOGGER.error('recognition monitor error: %s', type(exc).__name__)
-            await asyncio.sleep(.05)
+            await asyncio.sleep(LOOP_INTERVAL_SECONDS)
 
     async def close(self, app=None):
         if self._closed: return
         self._stopping = True
         self.hid_scanner.stop()
+        if self._camera_settle_task and not self._camera_settle_task.done():
+            self._camera_settle_task.cancel()
+            await asyncio.gather(self._camera_settle_task, return_exceptions=True)
         if self.entry_task and not self.entry_task.done():
             # An orderly service shutdown waits for the current filling; no automatic replay on restart.
             await self.entry_task

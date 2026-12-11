@@ -6,7 +6,7 @@ Purpose: Machine-oriented, high-density release ledger for coding agents working
 
 | Tag | SemVer | Date | Commit | Parent Baseline | Primary Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `v1.3.1` | `1.3.1` | `2026-12-11` | `v1.3.1` | `7647ea3` (`v1.3.0`) | 3rd parallel source mode `hid_scanner` (pure USB HID barcode scanner direct query, sharing `qr_api`/`qr_profile`/`screen_guard` with `qr_api`), `EV_LED` CapsLock/NumLock handshake reply under `EVIOCGRAB`, `fbcon` detach & `getty@tty1` disable preventing console login overlay on `/dev/fb0`, 3-way Web UI switcher + scanner device panel |
+| `v1.3.1` | `1.3.1` | `2026-12-11` | `v1.3.1` | `7647ea3` (`v1.3.0`) | 3rd parallel source mode `hid_scanner` (pure USB HID barcode scanner direct query, sharing `qr_api`/`qr_profile`/`screen_guard` with `qr_api`), mode-linked camera service stop/start + 5Hz controller/screen throttling & mtime config caching, `EV_LED` CapsLock/NumLock handshake reply under `EVIOCGRAB`, `fbcon` detach & `getty@tty1` disable preventing console login overlay on `/dev/fb0`, 3-way Web UI switcher + scanner device panel |
 | `v1.3.0` | `1.3.0` | `2026-12-09` | `7647ea3` | `7218099` (`v1.2.1`) | HDMI capture-card Screen Guard (`fullscreen` / `window` + `libscreen_match.so`), on-board screen Plan A+B live probe & top-right pill, Web UI standardization (`ScreenWorkbench`, `KeyPicker`, `HelpTip`, dynamic open tabs, separated OCR/QR configs), `NumLock` Alt+Hex Chinese input fix |
 | `v1.2.1` | `1.2.1` | `2026-12-09` | `85cf3f9` | `c188348` (`v1.2`) | Zero-unplug read-only FAT12/16/32 MSC extraction (`fat_reader.py`), torn-write & payload completeness guards, `zero_unplug_readonly: true`, `rebind_delay_seconds: 0.0`, Web MSC mode switch |
 | `v1.2` | `1.2.0` | `2026-12-04` | `c188348` | `e16217b` (`v1.1`) | Native RKNN+RGA+ZXing QR scan-to-query mode, Web QR config UI, `gender_branch` HID flow, MSC 5s rebind delay, self-contained `libZXing.so.3` offline zip |
@@ -48,7 +48,11 @@ Version bump touchpoints (keep all synchronized on release):
   - Added `detach_fbcon()` at startup in `screen.py` (unbinding `/sys/class/vtconsole/vtcon*` framebuffer console from `/dev/fb0`) and disabled `getty@tty1.service` in `install_rv1126b.py --activate` so `tty1` login prompts can never overwrite the status screen.
 - Web UI (`portal/portal/src/views/gateway/RecognitionView.vue`, `components/CameraPreview.vue`, `ConfigView.vue`):
   - Upgraded top `获取方式` to 3 parallel radio buttons (`摄像头 OCR` / `摄像头轮询扫码` / `扫码枪直接扫码`), shared `扫码接口与字段` & `录入流程` tabs for both scan modes, and added live `HID 扫码枪状态` panel with device selector & refresh.
-- Tests: added `tests/test_hid_scanner.py` (8 cases); updated `tests/test_release_version.py` (`1.3.1`).
+- Mode-Linked Camera Control & 5Hz Power/Thermal Optimization (`intake/controller.py`, `intake/web.py`, `intake/config.py`, `intake/screen.py`, `physical_print.py`):
+  - Added `IntakeController.sync_camera_service()` (guarded by `_service_lock` + 3s startup settle check): stops `rv1126b-gateway-preview.service` & `rv1126b-gateway-camera.service` in `hid_scanner` mode and restarts them automatically when switching back to `ocr` / `qr_api`.
+  - Throttled `IntakeController.run_loop()` from 20Hz (`0.05s`) to 5Hz (`0.2s`, `OBSERVE_STALE_SECONDS=0.6`), coalesced `status.json` writes via `_write_status_if_needed()` (immediate on state change, 1s heartbeat), skipped camera status file reads in `hid_scanner` mode, and mtime-cached `button.json`.
+  - Mtime-cached `report_enabled()` in `intake/config.py`, mtime-cached `display_rotation` + throttled `screen.py` to 5Hz (`0.2s`), and made disabled `PhysicalPrintWorker.run()` sleep 5s instead of 0.5s.
+- Tests: added `tests/test_hid_scanner.py` (9 cases); updated `tests/test_release_version.py` (`1.3.1`).
 
 ---
 
