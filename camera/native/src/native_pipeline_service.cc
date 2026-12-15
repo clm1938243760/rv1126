@@ -3,6 +3,7 @@
 #include "document_transform.h"
 #include "frame_quality.h"
 #include "npu_frequency_guard.h"
+#include "paper_corner_refiner.h"
 #include "paper_detection_orientation.h"
 #include "paper_stability.h"
 #include "ppocr_engine.h"
@@ -773,6 +774,9 @@ int main(int argc, char** argv) {
         if (detector_rotation % 90 != 0) {
             throw std::invalid_argument("PAPER_DETECTOR_ROTATION must be 0, 90, 180, or 270");
         }
+        const bool paper_refine_enabled = EnvironmentInteger("PAPER_REFINE_ENABLED", 1, 0, 1) != 0;
+        const int paper_refine_tta_modes = EnvironmentInteger(
+            "PAPER_REFINE_TTA_MODES", 4, 0, 4);
         rk3568_camera::DocAlignerRknn detector(
             argv[1], 0.5F, rk3568_camera::DocAlignerInputMode::kUint8);
         rk3568_camera::PpOcrEngine ocr(argv[2], argv[3]);
@@ -836,6 +840,8 @@ int main(int argc, char** argv) {
         std::future<rk3568_camera::OcrResult> pending_ocr;
         std::string pending_capture_id;
         std::function<void(const rk3568_camera::OcrResult&)> finish_ocr;
+        bool has_locked_refined_detection = false;
+        rk3568_camera::PaperDetection locked_refined_detection;
         int last_manual_trigger = EnvironmentInteger("MANUAL_TRIGGER", 0, 0, 1000000000);
         int last_cancel_generation = EnvironmentInteger("CANCEL_GENERATION", 0, 0, 1000000000);
         bool manual_requested = false;
@@ -875,6 +881,7 @@ int main(int argc, char** argv) {
                 finish_structured = {};
                 terminal_payload.clear();
                 terminal_status_visible = false;
+                has_locked_refined_detection = false;
                 manual_requested = false;
                 first_present_recorded = false;
                 first_present_ns = 0;
@@ -1052,9 +1059,14 @@ int main(int argc, char** argv) {
                     detection, frame.width, frame.height, detector_rotation);
                 const char* live_detection_path = std::getenv("LIVE_DETECTION_FILE");
                 if (live_detection_path && *live_detection_path) {
+                    const rk3568_camera::PaperDetection& published_live =
+                        (tracker.state() == rk3568_camera::PaperState::kLocked &&
+                         detection.detected && has_locked_refined_detection)
+                            ? locked_refined_detection
+                            : detection;
                     AtomicWrite(live_detection_path,
                         StagePayload("detecting", "live_detection", frame.sequence, 0,
-                                     0.0, &detection, active_capture_id), 0600, false);
+                                     0.0, &published_live, active_capture_id), 0600, false);
                 }
                 rk3568_camera::StabilityUpdate stability;
                 if (detection.detected) {
@@ -1099,6 +1111,7 @@ int main(int argc, char** argv) {
                         first_present_recorded = false;
                         first_present_ns = 0;
                         terminal_status_visible = false;
+                        has_locked_refined_detection = false;
                         active_capture_id.clear();
                         g_document_size = cv::Size();
                         terminal_payload.clear();
@@ -1181,6 +1194,55 @@ int main(int argc, char** argv) {
                 const double stable_ms = manual_mode ? 0.0 : first_present_ns > 0
                     ? (frame.timestamp_ns - first_present_ns) / 1000000.0
                     : stability.stable_span_ns / 1000000.0;
+
+                if (tracker.has_corner_history()) {
+                    const auto median_corners = tracker.MedianCorners();
+                    if (rk3568_camera::AcceptRefinedQuad(detection, median_corners)) {
+                        detection.corners = median_corners;
+                    }
+                }
+                if (paper_refine_enabled && paper_refine_tta_modes > 0) {
+                    capture_operation = "corner_refinement";
+                    try {
+                        rk3568_camera::PaperRefinementConfig refine_config;
+                        refine_config.tta_modes = paper_refine_tta_modes;
+                        const cv::Rect refine_crop = rk3568_camera::BuildCoarseToFineCrop(
+                            detection, refine_config.margin_ratio);
+                        const cv::Mat refine_base = rga.CropResizeNv12ToBgr(
+                            frame, refine_crop, 256, 256);
+                        const std::vector<int> tta_rotations =
+                            rk3568_camera::BuildTtaRotations(
+                                detector_rotation, refine_config.tta_modes);
+                        std::vector<rk3568_camera::PaperDetection> candidates;
+                        candidates.reserve(tta_rotations.size());
+                        for (int rotation : tta_rotations) {
+                            cv::Mat rotated_input = RotateDetectorInput(refine_base, rotation);
+                            const bool tta_swaps = rotation == 90 || rotation == 270;
+                            rk3568_camera::PaperDetection cand = detector.DetectBgr(
+                                rotated_input,
+                                tta_swaps ? refine_crop.height : refine_crop.width,
+                                tta_swaps ? refine_crop.width : refine_crop.height);
+                            cand = rk3568_camera::RemapDetectionFromClockwiseRotation(
+                                cand, refine_crop.width, refine_crop.height, rotation);
+                            cand = rk3568_camera::MapCropDetectionToFrame(
+                                cand, refine_crop, frame.width, frame.height);
+                            candidates.push_back(cand);
+                        }
+                        detection = rk3568_camera::FuseRefinedCandidates(
+                            detection, candidates, refine_config);
+                    } catch (const std::exception& exc) {
+                        std::cerr << "corner refinement failed; keeping coarse corners: "
+                                  << exc.what() << "\n";
+                    }
+                }
+                locked_refined_detection = detection;
+                has_locked_refined_detection = true;
+                if (live_detection_path && *live_detection_path) {
+                    AtomicWrite(live_detection_path,
+                        StagePayload("detecting", "live_detection", frame.sequence, 0,
+                                     0.0, &locked_refined_detection, active_capture_id),
+                        0600, false);
+                }
 
                 capture_operation = "transform_plan";
                 const rk3568_camera::DocumentTransformPlan transform =

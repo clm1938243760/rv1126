@@ -730,6 +730,9 @@ class WifiManager:
                     pass
 
     def _ensure_wifi_ready(self, device: str) -> None:
+        self._ensure_wifi_device_ready(device, stop_hotspot=True)
+
+    def _ensure_wifi_device_ready(self, device: str, *, stop_hotspot: bool = True) -> None:
         try:
             self._run_command(["rfkill", "unblock", "wifi"], timeout=5)
         except (WifiError, OSError):
@@ -738,23 +741,51 @@ class WifiManager:
             self._run(["radio", "wifi", "on"], timeout=10)
         except WifiError:
             pass
-        try:
-            devices = self._wifi_devices()
-        except WifiError:
-            return
-        target = next((item for item in devices if item["device"] == device), None)
-        if target is None:
-            return
-        if target["state"] == "unmanaged":
+        deadline = time.monotonic() + 5.0
+        target: dict[str, str] | None = None
+        while True:
             try:
-                self._run(["device", "set", device, "managed", "yes"], timeout=10)
+                devices = self._wifi_devices()
             except WifiError:
-                pass
-        if target["connection"] == self.DEFAULT_HOTSPOT_CONNECTION:
+                return
+            target = next((item for item in devices if item["device"] == device), None)
+            if target is None:
+                return
+            if target["state"] == "unmanaged":
+                try:
+                    self._run(["device", "set", device, "managed", "yes"], timeout=10)
+                except WifiError:
+                    pass
+            if target["state"] != "unavailable" or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if stop_hotspot and target["connection"] == self.DEFAULT_HOTSPOT_CONNECTION:
             try:
                 self._run(["connection", "down", self.DEFAULT_HOTSPOT_CONNECTION], timeout=20)
             except WifiError:
                 pass
+
+    def _resolve_hotspot_device(
+        self,
+        configured: str,
+        devices: list[dict[str, str]] | None = None,
+    ) -> str | None:
+        preferred = self._validate_device(configured)
+        wifi_devices = self._wifi_devices() if devices is None else devices
+        if any(item["device"] == preferred for item in wifi_devices):
+            return preferred
+        managed = next((item for item in wifi_devices if item["state"] != "unmanaged"), None)
+        if managed:
+            return managed["device"]
+        if wifi_devices:
+            return wifi_devices[0]["device"]
+        return None
+
+    def _connection_interface_name(self, connection_name: str) -> str:
+        try:
+            return self._run(["-g", "connection.interface-name", "connection", "show", connection_name]).strip()
+        except WifiError:
+            return ""
 
     def _find_profile_uuid(self, name: str, add_output: str = "") -> str:
         for token in add_output.replace("(", " ").replace(")", " ").split():
@@ -914,10 +945,10 @@ class WifiManager:
         return self.status()
 
     def configure_hotspot(self, config: HotspotConfig) -> dict[str, Any]:
-        device = self._validate_device(config.device)
+        device = self._resolve_hotspot_device(config.device)
         ssid = self._validate_ssid(config.ssid)
         password = self._validate_password(config.password)
-        if not any(item["device"] == device for item in self._wifi_devices()):
+        if not device:
             raise ValueError("hotspot Wi-Fi device not found")
 
         profiles = self._connection_profiles()
@@ -951,6 +982,8 @@ class WifiManager:
                 "-10",
                 "802-11-wireless.mode",
                 "ap",
+                "802-11-wireless.band",
+                "bg",
                 "802-11-wireless.ssid",
                 ssid,
                 "802-11-wireless.powersave",
@@ -972,6 +1005,7 @@ class WifiManager:
         )
         if active:
             self._run(["connection", "down", config.connection_name], timeout=30)
+            self._ensure_wifi_device_ready(device, stop_hotspot=False)
             self._run(["connection", "up", config.connection_name, "ifname", device], timeout=60)
             self._hotspot_started_at = time.monotonic()
             self._hotspot_last_client_at = None
@@ -986,6 +1020,7 @@ class WifiManager:
 
     def hotspot_status(self, config: HotspotConfig) -> dict[str, Any]:
         devices = self._wifi_devices()
+        resolved_device = self._resolve_hotspot_device(config.device, devices)
         profiles = self._connection_profiles()
         active_item = next(
             (item for item in self._active_connections() if item["name"] == config.connection_name),
@@ -998,7 +1033,8 @@ class WifiManager:
         if not active:
             self._hotspot_started_at = None
             self._hotspot_last_client_at = None
-        clients = self._hotspot_clients(config.device) if active else 0
+        active_device = (active_item.get("device") if active_item else "") or resolved_device or config.device
+        clients = self._hotspot_clients(active_device) if active else 0
         if clients:
             self._hotspot_last_client_at = now
         idle_base = self._hotspot_last_client_at or self._hotspot_started_at or now
@@ -1006,10 +1042,10 @@ class WifiManager:
         timeout_seconds = config.idle_timeout_minutes * 60
         remaining = max(0, timeout_seconds - idle_seconds) if active and timeout_seconds else None
         return {
-            "available": any(item["device"] == config.device for item in devices),
+            "available": resolved_device is not None,
             "configured": any(item["name"] == config.connection_name for item in profiles),
             "active": active,
-            "device": config.device,
+            "device": active_device,
             "ssid": config.ssid,
             "address": config.address,
             "autostart": config.autostart,
@@ -1023,10 +1059,13 @@ class WifiManager:
         profiles = self._connection_profiles()
         exists = any(item["name"] == config.connection_name for item in profiles)
         if enabled:
-            if not exists:
+            device = self._resolve_hotspot_device(config.device)
+            if not device:
+                raise ValueError("hotspot Wi-Fi device not found")
+            if not exists or self._connection_interface_name(config.connection_name) != device:
                 self.configure_hotspot(config)
-            self._run(["radio", "wifi", "on"])
-            self._run(["connection", "up", config.connection_name, "ifname", config.device], timeout=60)
+            self._ensure_wifi_device_ready(device, stop_hotspot=False)
+            self._run(["connection", "up", config.connection_name, "ifname", device], timeout=60)
             self._hotspot_started_at = time.monotonic()
             self._hotspot_last_client_at = None
         elif exists and any(item["name"] == config.connection_name for item in self._active_connections()):

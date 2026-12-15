@@ -308,6 +308,19 @@ class IntakeWorkflowTests(unittest.TestCase):
 
 
 class GenericFieldWorkerTests(unittest.TestCase):
+    def _run_worker(self, schema: dict, ocr_items: list[dict], image_size: list[int] | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = {
+                'capture_id': 'test-cap',
+                'image_size': image_size or [1000, 1000],
+                'field_schema': schema,
+                'ocr': ocr_items,
+            }
+            (root / 'input.json').write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            worker.process_once(root / 'input.json', root / 'unused.json', root / 'full.json', root / 'result.json', root / 'status.json')
+            return json.loads((root / 'result.json').read_text(encoding='utf-8'))
+
     def test_arbitrary_field_and_profile_derived_value(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -322,6 +335,131 @@ class GenericFieldWorkerTests(unittest.TestCase):
             self.assertEqual(result['fields']['ward']['value'], 'A12')
             self.assertEqual(result['fields']['ward_copy']['value'], 'A12')
             self.assertNotIn('xing', result['fields'])
+
+    def test_split_label_and_value_with_low_label_score_and_skew(self):
+        schema = {'fields': [{
+            'field_key': 'patient_id', 'label': '患者 ID', 'label_aliases': ['ID'],
+            'required': True, 'position': 'right_then_below', 'char_type': 'alnum', 'min_ocr_score': 0.65,
+        }]}
+        # Label "ID：" scores 0.52 (< 0.65) and is slightly shifted vertically vs "18923131"
+        result = self._run_worker(schema, [
+            {'text': 'ID：', 'score': 0.52, 'box': [100, 200, 150, 224]},
+            {'text': '18923131', 'score': 0.96, 'box': [165, 214, 310, 246]},
+        ])
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(result['fields']['patient_id']['value'], '18923131')
+        self.assertAlmostEqual(result['fields']['patient_id']['probability'], 0.96, places=4)
+
+    def test_split_label_with_leading_colon_on_value_and_label_variants(self):
+        schema = {'fields': [
+            {
+                'field_key': 'patient_id', 'label': '患者 ID', 'label_aliases': ['ID'],
+                'required': True, 'position': 'right_then_below', 'char_type': 'alnum', 'min_ocr_score': 0.65,
+            },
+            {
+                'field_key': 'patient_name', 'label': '姓名', 'label_aliases': ['姓名'],
+                'required': True, 'position': 'right_then_below', 'char_type': 'chinese', 'min_ocr_score': 0.65,
+            },
+        ]}
+        # Colon attached to value span + case/space/punctuation variants + split Chinese name + non-matching 姓名拼音
+        result = self._run_worker(schema, [
+            {'text': 'id', 'score': 0.55, 'box': [100, 200, 135, 230]},
+            {'text': '：18923131', 'score': 0.95, 'box': [140, 200, 310, 230]},
+            {'text': '姓名拼音：ZHANGSAN', 'score': 0.98, 'box': [100, 260, 360, 290]},
+            {'text': '姓 名.', 'score': 0.58, 'box': [100, 320, 165, 350]},
+            {'text': '张', 'score': 0.94, 'box': [175, 320, 205, 350]},
+            {'text': '三', 'score': 0.93, 'box': [212, 320, 242, 350]},
+        ])
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(result['fields']['patient_id']['value'], '18923131')
+        self.assertEqual(result['fields']['patient_name']['value'], '张三')
+
+    def test_split_label_pair_and_split_value_digits_and_missing_colon(self):
+        schema = {'fields': [{
+            'field_key': 'patient_id', 'label': '患者ID', 'label_aliases': ['患者ID'],
+            'required': True, 'position': 'right_then_below', 'char_type': 'digits', 'fixed_length': 8, 'min_ocr_score': 0.65,
+        }]}
+        result = self._run_worker(schema, [
+            {'text': '患者', 'score': 0.88, 'box': [80, 200, 135, 230]},
+            {'text': 'ID：', 'score': 0.54, 'box': [142, 200, 185, 230]},
+            {'text': '1892', 'score': 0.91, 'box': [198, 200, 265, 230]},
+            {'text': '3131', 'score': 0.97, 'box': [275, 200, 342, 230]},
+        ])
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(result['fields']['patient_id']['value'], '18923131')
+        self.assertEqual(result['conflict_fields'], [])
+
+        # Single-span missing colon: "ID18923131"
+        schema_single = {'fields': [{
+            'field_key': 'patient_id', 'label': 'ID', 'label_aliases': ['ID'],
+            'required': True, 'position': 'right_then_below', 'char_type': 'digits', 'min_ocr_score': 0.65,
+        }]}
+        res_single = self._run_worker(schema_single, [
+            {'text': 'ID18923131', 'score': 0.95, 'box': [100, 200, 300, 230]},
+        ])
+        self.assertEqual(res_single['status'], 'accepted')
+        self.assertEqual(res_single['fields']['patient_id']['value'], '18923131')
+
+    def test_empty_field_stops_at_next_field_label_barrier(self):
+        schema = {'fields': [
+            {
+                'field_key': 'patient_id', 'label': 'ID', 'label_aliases': ['ID'],
+                'required': True, 'position': 'right', 'char_type': 'any', 'min_ocr_score': 0.65,
+            },
+            {
+                'field_key': 'patient_name', 'label': '姓名', 'label_aliases': ['姓名'],
+                'required': True, 'position': 'right', 'char_type': 'any', 'min_ocr_score': 0.65,
+            },
+        ]}
+        result = self._run_worker(schema, [
+            {'text': 'ID：', 'score': 0.90, 'box': [100, 200, 145, 230]},
+            {'text': '姓名：', 'score': 0.95, 'box': [200, 200, 260, 230]},
+            {'text': '张三', 'score': 0.97, 'box': [270, 200, 330, 230]},
+        ])
+        self.assertEqual(result['status'], 'review_required')
+        self.assertIn('patient_id', result['missing_fields'])
+        self.assertEqual(result['fields']['patient_name']['value'], '张三')
+
+    def test_fixed_roi_normalizes_unit_coords_and_handles_split_label_and_value(self):
+        # Web UI stores roi in [0, 1]; spans use [0, 1000].
+        # Even with char_type="any" and higher score on "ID：", label must not win or cause conflict.
+        for aliases in (['ID'], []):
+            with self.subTest(aliases=aliases):
+                schema = {'fields': [{
+                    'field_key': 'patient_id', 'label': '患者 ID', 'label_aliases': aliases,
+                    'required': True, 'position': 'fixed_roi', 'roi': [0.05, 0.15, 0.45, 0.30],
+                    'char_type': 'any', 'min_ocr_score': 0.65,
+                }]}
+                result = self._run_worker(schema, [
+                    {'text': 'ID：', 'score': 0.95, 'box': [100, 200, 150, 230]},
+                    {'text': '18923131', 'score': 0.93, 'box': [165, 200, 310, 230]},
+                    {'text': '无关文本', 'score': 0.99, 'box': [600, 600, 800, 630]},
+                ])
+                self.assertEqual(result['status'], 'accepted')
+                self.assertEqual(result['fields']['patient_id']['value'], '18923131')
+                self.assertEqual(result['conflict_fields'], [])
+
+        # Unlabeled fixed_roi with value split into two fragments where trailing fragment has higher score
+        schema_split = {'fields': [{
+            'field_key': 'patient_id', 'label': '编号', 'label_aliases': [],
+            'required': True, 'position': 'fixed_roi', 'roi': [0.05, 0.15, 0.45, 0.30],
+            'char_type': 'digits', 'min_ocr_score': 0.65,
+        }]}
+        res_split = self._run_worker(schema_split, [
+            {'text': '1892', 'score': 0.90, 'box': [160, 200, 225, 230]},
+            {'text': '3131', 'score': 0.98, 'box': [235, 200, 300, 230]},
+        ])
+        self.assertEqual(res_split['status'], 'accepted')
+        self.assertEqual(res_split['fields']['patient_id']['value'], '18923131')
+        self.assertEqual(res_split['conflict_fields'], [])
+
+        # Genuine conflict inside fixed_roi (two unrelated numbers on different rows) still flags review_required
+        res_conflict = self._run_worker(schema_split, [
+            {'text': '18923131', 'score': 0.95, 'box': [120, 170, 280, 200]},
+            {'text': '99887766', 'score': 0.94, 'box': [120, 235, 280, 265]},
+        ])
+        self.assertEqual(res_conflict['status'], 'review_required')
+        self.assertIn('patient_id', res_conflict['conflict_fields'])
 
 
 class PhysicalButtonWorkflowTests(unittest.IsolatedAsyncioTestCase):

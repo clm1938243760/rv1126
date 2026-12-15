@@ -1,11 +1,12 @@
 # RV1126B Gateway Changelog (AI Context Specification)
 
-Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.3.1` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
+Purpose: Machine-oriented, high-density release ledger for coding agents working on `rv1126` (`gadget-msc-printer` / `rv1126b-report-gateway`). Covers `v1.0` through `v1.3.2` with exact commits, config keys, API contracts, native artifacts, invariants, and test anchors.
 
 ## 0. Version Index
 
 | Tag | SemVer | Date | Commit | Parent Baseline | Primary Scope |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `v1.3.2` | `1.3.2` | `2026-12-15` | `v1.3.2` | `b2c4a82` (`v1.3.1`) | Capture-time paper corner precision upgrade (stability window `MedianCorners()`, hardware RGA `CropResizeNv12ToBgr()`, aspect-preserving real-image square crop + 4-way TTA median fusion with geometric guardrails), OCR split label/value & `fixed_roi` `[0,1]->[0,1000]` resolver fixes, single-radio Wi-Fi hotspot fallback (`wlan1`->`wlan0`), `rfkill unblock` readiness wait & 2.4GHz `band bg` |
 | `v1.3.1` | `1.3.1` | `2026-12-11` | `v1.3.1` | `7647ea3` (`v1.3.0`) | 3rd parallel source mode `hid_scanner` (pure USB HID barcode scanner direct query, sharing `qr_api`/`qr_profile`/`screen_guard` with `qr_api`), mode-linked camera service stop/start + 5Hz controller/screen throttling & mtime config caching, `EV_LED` CapsLock/NumLock handshake reply under `EVIOCGRAB`, `fbcon` detach & `getty@tty1` disable preventing console login overlay on `/dev/fb0`, 3-way Web UI switcher + scanner device panel |
 | `v1.3.0` | `1.3.0` | `2026-12-09` | `7647ea3` | `7218099` (`v1.2.1`) | HDMI capture-card Screen Guard (`fullscreen` / `window` + `libscreen_match.so`), on-board screen Plan A+B live probe & top-right pill, Web UI standardization (`ScreenWorkbench`, `KeyPicker`, `HelpTip`, dynamic open tabs, separated OCR/QR configs), `NumLock` Alt+Hex Chinese input fix |
 | `v1.2.1` | `1.2.1` | `2026-12-09` | `85cf3f9` | `c188348` (`v1.2`) | Zero-unplug read-only FAT12/16/32 MSC extraction (`fat_reader.py`), torn-write & payload completeness guards, `zero_unplug_readonly: true`, `rebind_delay_seconds: 0.0`, Web MSC mode switch |
@@ -13,7 +14,7 @@ Purpose: Machine-oriented, high-density release ledger for coding agents working
 | `v1.1` | `1.1.0` | `2026-12-03` | `e16217b` | `7c92cd0` (`v1.0`) | HTTP `202` audited/multi-application handling + `select-application`, `205` stop-retry, `IsDoctorSelect` XML/UI toggle, Web camera preview switch |
 | `v1.0` | `1.0.0` | `2026-12-02` | `7c92cd0` | `93e5be5` | Terminal binding & `deviceCode` sync, `hospitalCode` header, retry XML refresh, FibroScan `.fibx` PDF extraction, Wi-Fi/hotspot fixes, fixed surname/given_name derived fields, MSC 2-3s latency tuning |
 
-Remotes synced through `v1.3.1`:
+Remotes synced through `v1.3.2`:
 - `origin`: `https://github.com/clm1938243760/rv1126.git`
 - `gitlab`: `https://gitlab.dev.jvlei.com/chenliming/vision-box-rv1126b.git`
 
@@ -24,6 +25,30 @@ Version bump touchpoints (keep all synchronized on release):
 - `src/gadget_msc_printer/terminal_register.py` (`DEFAULT_CLIENT_VERSION`)
 - `portal/portal/src/views/gateway/ConfigView.vue` (`regForm.client_version` placeholder/defaults)
 - `tests/test_release_version.py` (`application_version()`)
+
+---
+
+## 0.2 Release `v1.3.2` (`1.3.2`, Tag `v1.3.2`, 2026-12-15)
+
+### Capture-Time Paper Corner Refinement (`camera/native/`)
+- `include/paper_stability.h`, `src/paper_stability.cc`: record `corner_history_` (up to 16 frames) across the stable window and expose `has_corner_history()` / `MedianCorners()` to eliminate single-frame corner jitter.
+- `include/rga_preprocessor.h`, `src/rga_preprocessor.cc`: added `CropResizeNv12ToBgr(frame, crop, width, height)` using hardware RGA `improcess` for single-step even-aligned 4K NV12 crop + resize to `256x256`.
+- Added `include/paper_corner_refiner.h` & `src/paper_corner_refiner.cc` (linked into `rk3568_pipeline_core` in `CMakeLists.txt`):
+  - `BuildCoarseToFineCrop(coarse, margin_ratio=0.15)`: aspect-preserving real-image square crop (no synthetic letterbox borders) clamped and even-aligned for RGA NV12.
+  - `BuildTtaRotations(primary_rotation, tta_modes)`, `MapCropDetectionToFrame()`, `AlignQuadOrder()` (cyclic shift + winding normalization), `AcceptRefinedQuad()` (strict convexity, winding match, area ratio `[0.60, 1.65]`, max/mean corner shift vs diagonal), and `FuseRefinedCandidates()` (coordinate-wise median with safe coarse fallback).
+- `src/native_pipeline_service.cc`: executes median + Stage-2 4-way TTA (`0/90/180/270`) once when `stability.triggered` fires (0 ms idle overhead; env knobs `PAPER_REFINE_ENABLED=1`, `PAPER_REFINE_TTA_MODES=4`) and keeps `live-detection.json` synced to `locked_refined_detection` while locked.
+- Tests: added `TestMedianCornersAndRefiner()` in `camera/native/tests/paper_stability_test.cc`; cross-compiled via `scripts/build_rv1126b_native.sh` and verified on board (`rk3568_pipeline_core_tests` passed).
+
+### OCR Split Label/Value & `fixed_roi` Resolver (`camera/report_parser/src/rk3588_report_parser/rule_field_resolver.py`)
+- Normalized `fixed_roi` boxes from Web UI `[0, 1]` coordinates into `[0, 1000]` matching `spans.py`, switched inclusion to `IoA >= 0.5`, excluded standalone `xxx:` label stubs inside `fixed_roi`, and added `char_type="chinese"`.
+- Relaxed label anchor score floor (`min(min_ocr_score, 0.30)`) while preserving `min_ocr_score` on value spans and reporting value span probability.
+- Added case/whitespace/punctuation-tolerant label matching, leading-colon stripping on adjacent value spans, geometric same-row relation without requiring identical `line_id`, split-label/split-value merging, and cross-field label barriers.
+- Tests: expanded `tests/test_intake.py` with 5 resolver regression tests.
+
+### Single-Radio Wi-Fi Hotspot Fix (`src/gadget_msc_printer/wifi_manager.py`)
+- Added `_resolve_hotspot_device()` (prefers configured `wlan1` when present on dual-radio boards; falls back to available managed radio `wlan0` on single-radio RV1126B), `_connection_interface_name()`, and `_ensure_wifi_device_ready(..., stop_hotspot=False)` (runs `rfkill unblock wifi`, `nmcli radio wifi on`, and polls up to 5s until device leaves `unavailable`).
+- `configure_hotspot()` explicitly sets `802-11-wireless.band bg` (2.4GHz) and `set_hotspot()` reconfigures existing profiles if bound to a stale interface name.
+- Tests: added `test_hotspot_falls_back_to_wlan0_and_unblocks_rfkill_on_single_radio` in `tests/test_wifi_manager.py`; updated `tests/test_release_version.py` (`1.3.2`).
 
 ---
 

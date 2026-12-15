@@ -34,6 +34,8 @@ StabilityUpdate PaperStabilityTracker::UpdatePresent(unsigned int sequence,
         StartTracking(sequence, timestamp_ns, current);
         corner_minimum_ = detection.corners;
         corner_maximum_ = detection.corners;
+        corner_history_.clear();
+        corner_history_.push_back(detection.corners);
         return Result("paper_acquired");
     }
     if (has_last_sequence_ && sequence == last_sequence_) {
@@ -78,6 +80,8 @@ StabilityUpdate PaperStabilityTracker::UpdatePresent(unsigned int sequence,
         StartTracking(sequence, timestamp_ns, current);
         corner_minimum_ = detection.corners;
         corner_maximum_ = detection.corners;
+        corner_history_.clear();
+        corner_history_.push_back(detection.corners);
         return Result("paper_moved");
     }
 
@@ -85,6 +89,9 @@ StabilityUpdate PaperStabilityTracker::UpdatePresent(unsigned int sequence,
     last_timestamp_ns_ = timestamp_ns;
     corner_minimum_ = corner_minimum;
     corner_maximum_ = corner_maximum;
+    if (corner_history_.size() < 16U) {
+        corner_history_.push_back(detection.corners);
+    }
     ++observations_;
     const std::uint64_t span = timestamp_ns - tracking_since_ns_;
     if (observations_ >= config_.minimum_observations && span >= config_.minimum_span_ns) {
@@ -136,6 +143,7 @@ void PaperStabilityTracker::Reset() {
     last_iou_ = 0.0;
     last_center_shift_ = 0.0;
     last_area_change_ = 0.0;
+    corner_history_.clear();
 }
 
 StabilityUpdate PaperStabilityTracker::LockPresent(unsigned int sequence,
@@ -143,6 +151,10 @@ StabilityUpdate PaperStabilityTracker::LockPresent(unsigned int sequence,
     if (!detection.detected) throw std::invalid_argument("manual capture requires paper");
     ValidateOrder(sequence, timestamp_ns);
     StartTracking(sequence, timestamp_ns, Normalize(detection));
+    corner_minimum_ = detection.corners;
+    corner_maximum_ = detection.corners;
+    corner_history_.clear();
+    corner_history_.push_back(detection.corners);
     state_ = PaperState::kLocked;
     missing_started_ = false;
     StabilityUpdate update = Result("manual_capture");
@@ -157,6 +169,30 @@ void PaperStabilityTracker::SetRemovalSpan(std::uint64_t span_ns) {
 }
 
 PaperState PaperStabilityTracker::state() const { return state_; }
+
+bool PaperStabilityTracker::has_corner_history() const { return !corner_history_.empty(); }
+
+std::array<PointF, 4> PaperStabilityTracker::MedianCorners() const {
+    std::array<PointF, 4> median{};
+    if (corner_history_.empty()) {
+        return median;
+    }
+    std::vector<float> xs(corner_history_.size());
+    std::vector<float> ys(corner_history_.size());
+    const std::size_t count = corner_history_.size();
+    const std::size_t mid = count / 2U;
+    for (std::size_t corner = 0; corner < 4U; ++corner) {
+        for (std::size_t idx = 0; idx < count; ++idx) {
+            xs[idx] = corner_history_[idx][corner].x;
+            ys[idx] = corner_history_[idx][corner].y;
+        }
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        median[corner].x = (count % 2U == 1U) ? xs[mid] : 0.5F * (xs[mid - 1U] + xs[mid]);
+        median[corner].y = (count % 2U == 1U) ? ys[mid] : 0.5F * (ys[mid - 1U] + ys[mid]);
+    }
+    return median;
+}
 
 PaperStabilityTracker::Geometry PaperStabilityTracker::Normalize(
     const PaperDetection& detection) {

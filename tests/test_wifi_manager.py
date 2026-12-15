@@ -367,6 +367,68 @@ class WifiManagerTests(unittest.TestCase):
         self.assertFalse(runner.hotspot_up)
         self.assertIn(["nmcli", "connection", "down", "gmp-hotspot"], runner.commands)
 
+    def test_hotspot_falls_back_to_wlan0_and_unblocks_rfkill_on_single_radio(self) -> None:
+        class SingleRadioHotspotRunner:
+            def __init__(self) -> None:
+                self.radio_on = False
+                self.unblocked = False
+                self.configured = False
+                self.active = False
+                self.commands: list[list[str]] = []
+
+            def __call__(self, command: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+                self.commands.append(command)
+                if command == ["rfkill", "unblock", "wifi"]:
+                    self.unblocked = True
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if command == ["iw", "dev", "wlan0", "station", "dump"]:
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                args = command[1:]
+                if args == ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"]:
+                    if self.active:
+                        line = "wlan0:wifi:connected:gmp-hotspot\n"
+                    elif self.radio_on and self.unblocked:
+                        line = "wlan0:wifi:disconnected:\n"
+                    else:
+                        line = "wlan0:wifi:unavailable:\n"
+                    return subprocess.CompletedProcess(command, 0, line, "")
+                if args == ["-t", "-f", "NAME,TYPE,AUTOCONNECT", "connection", "show"]:
+                    out = "gmp-hotspot:802-11-wireless:no\n" if self.configured else ""
+                    return subprocess.CompletedProcess(command, 0, out, "")
+                if args == ["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"]:
+                    out = "gmp-hotspot:802-11-wireless:wlan0\n" if self.active else ""
+                    return subprocess.CompletedProcess(command, 0, out, "")
+                if args == ["radio", "wifi", "on"]:
+                    self.radio_on = True
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                if args[:2] == ["connection", "add"]:
+                    self.configured = True
+                    return subprocess.CompletedProcess(command, 0, "added", "")
+                if args[:2] == ["connection", "modify"]:
+                    return subprocess.CompletedProcess(command, 0, "ok", "")
+                if args == ["connection", "up", "gmp-hotspot", "ifname", "wlan0"]:
+                    self.active = True
+                    return subprocess.CompletedProcess(command, 0, "up", "")
+                return subprocess.CompletedProcess(command, 1, "", f"unexpected: {command}")
+
+        runner = SingleRadioHotspotRunner()
+        manager = WifiManager(runner)
+        config = AppConfig().hotspot
+        self.assertEqual(config.device, "wlan1")
+
+        initial = manager.hotspot_status(config)
+        self.assertTrue(initial["available"])
+        self.assertEqual(initial["device"], "wlan0")
+
+        started = manager.set_hotspot(config, True)
+        self.assertTrue(started["active"])
+        self.assertEqual(started["device"], "wlan0")
+        self.assertIn(["rfkill", "unblock", "wifi"], runner.commands)
+        self.assertIn(["nmcli", "connection", "up", "gmp-hotspot", "ifname", "wlan0"], runner.commands)
+        modify_cmd = next(cmd for cmd in runner.commands if cmd[:3] == ["nmcli", "connection", "modify"])
+        self.assertIn("bg", modify_cmd)
+        self.assertIn("wlan0", modify_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

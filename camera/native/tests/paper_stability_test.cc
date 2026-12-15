@@ -1,5 +1,6 @@
 #include "paper_stability.h"
 #include "detection_cadence.h"
+#include "paper_corner_refiner.h"
 #include "paper_detection_orientation.h"
 #include "structured_feedback.h"
 
@@ -205,6 +206,103 @@ void TestStructuredFeedbackProtocol() {
     assert(!rk3568_camera::ParseStructuredFeedback(id + " accepted 8 20 extra", &feedback));
 }
 
+void TestMedianCornersAndRefiner() {
+    // 1. Multi-frame median filters out single-frame corner jitter.
+    rk3568_camera::PaperStabilityTracker tracker;
+    assert(!tracker.has_corner_history());
+    const auto d0 = Detection(0.0F);
+    const auto d1 = Detection(10.0F);
+    const auto d2 = Detection(2.0F);
+    const auto d3 = Detection(4.0F);
+    tracker.UpdatePresent(1, 1000000000ULL, d0);
+    tracker.UpdatePresent(2, 1080000000ULL, d1);
+    tracker.UpdatePresent(3, 1160000000ULL, d2);
+    const auto triggered = tracker.UpdatePresent(4, 1240000000ULL, d3);
+    assert(triggered.triggered);
+    assert(tracker.has_corner_history());
+    const auto median = tracker.MedianCorners();
+    // Sorted x offsets: 0, 2, 4, 10 -> median = 3.0
+    assert(std::abs(median[0].x - (d0.corners[0].x + 3.0F)) < 0.01F);
+    tracker.Reset();
+    assert(!tracker.has_corner_history());
+
+    // 2. Coarse-to-fine crop is aspect-preserving, clamped, and even-aligned.
+    rk3568_camera::PaperDetection coarse;
+    coarse.detected = true;
+    coarse.confidence = 0.99F;
+    coarse.frame_width = 3840;
+    coarse.frame_height = 2160;
+    coarse.corners = {{{1155.0F, 485.0F}, {3495.0F, 360.0F},
+                       {3600.0F, 1315.0F}, {1175.0F, 1360.0F}}};
+    const cv::Rect crop = rk3568_camera::BuildCoarseToFineCrop(coarse, 0.15);
+    assert(crop.x >= 0 && crop.y >= 0);
+    assert(crop.x + crop.width <= 3840 && crop.y + crop.height <= 2160);
+    assert((crop.x | crop.y | crop.width | crop.height) % 2 == 0);
+    assert(crop.width >= 2600 && crop.height == 2160);
+
+    // Small paper near top-left gets a square even-aligned crop.
+    rk3568_camera::PaperDetection small_paper = coarse;
+    small_paper.corners = {{{100.0F, 120.0F}, {700.0F, 120.0F},
+                            {700.0F, 520.0F}, {100.0F, 520.0F}}};
+    const cv::Rect small_crop = rk3568_camera::BuildCoarseToFineCrop(small_paper, 0.15);
+    assert((small_crop.x | small_crop.y | small_crop.width | small_crop.height) % 2 == 0);
+    assert(std::abs(small_crop.width - small_crop.height) <= 4);
+
+    // 3. TTA rotation list ordering.
+    const auto r4 = rk3568_camera::BuildTtaRotations(90, 4);
+    assert(r4.size() == 4 && r4[0] == 90 && r4[1] == 270 && r4[2] == 180 && r4[3] == 0);
+    const auto r2 = rk3568_camera::BuildTtaRotations(90, 2);
+    assert(r2.size() == 2 && r2[0] == 90 && r2[1] == 270);
+
+    // 4. Cyclic shift and reversed winding alignment.
+    const std::array<rk3568_camera::PointF, 4> shifted = {
+        coarse.corners[2], coarse.corners[3], coarse.corners[0], coarse.corners[1]};
+    const auto aligned_shift = rk3568_camera::AlignQuadOrder(coarse.corners, shifted);
+    for (std::size_t idx = 0; idx < 4U; ++idx) {
+        assert(std::abs(aligned_shift[idx].x - coarse.corners[idx].x) < 0.01F);
+        assert(std::abs(aligned_shift[idx].y - coarse.corners[idx].y) < 0.01F);
+    }
+    const std::array<rk3568_camera::PointF, 4> reversed = {
+        coarse.corners[0], coarse.corners[3], coarse.corners[2], coarse.corners[1]};
+    const auto aligned_rev = rk3568_camera::AlignQuadOrder(coarse.corners, reversed);
+    for (std::size_t idx = 0; idx < 4U; ++idx) {
+        assert(std::abs(aligned_rev[idx].x - coarse.corners[idx].x) < 0.01F);
+        assert(std::abs(aligned_rev[idx].y - coarse.corners[idx].y) < 0.01F);
+    }
+
+    // 5. Guardrails reject non-convex and desk blowout, accept realistic recovery.
+    const std::array<rk3568_camera::PointF, 4> good_refined = {
+        {{1090.0F, 455.0F}, {3540.0F, 375.0F}, {3610.0F, 1270.0F}, {1145.0F, 1375.0F}}};
+    assert(rk3568_camera::AcceptRefinedQuad(coarse, good_refined));
+    const std::array<rk3568_camera::PointF, 4> desk_blowout = {
+        {{100.0F, 50.0F}, {3800.0F, 50.0F}, {3800.0F, 2100.0F}, {100.0F, 2100.0F}}};
+    assert(!rk3568_camera::AcceptRefinedQuad(coarse, desk_blowout));
+    const std::array<rk3568_camera::PointF, 4> bowtie = {
+        {{1090.0F, 455.0F}, {3610.0F, 1270.0F}, {3540.0F, 375.0F}, {1145.0F, 1375.0F}}};
+    assert(!rk3568_camera::AcceptRefinedQuad(coarse, bowtie));
+
+    // 6. 4-way TTA median rejects an outlier orientation and recovers true corners.
+    std::vector<rk3568_camera::PaperDetection> cands;
+    for (int idx = 0; idx < 3; ++idx) {
+        rk3568_camera::PaperDetection c = coarse;
+        c.corners = good_refined;
+        c.confidence = 0.98F;
+        c.corners[0].x += static_cast<float>(idx - 1) * 4.0F;
+        cands.push_back(c);
+    }
+    rk3568_camera::PaperDetection outlier = coarse;
+    outlier.corners = desk_blowout;
+    outlier.confidence = 0.95F;
+    cands.push_back(outlier);
+    const auto fused = rk3568_camera::FuseRefinedCandidates(coarse, cands);
+    assert(std::abs(fused.corners[0].x - good_refined[0].x) < 0.01F);
+    assert(std::abs(fused.corners[0].y - good_refined[0].y) < 0.01F);
+
+    // 7. Fallback to coarse when all candidates fail.
+    const auto fallback = rk3568_camera::FuseRefinedCandidates(coarse, {outlier});
+    assert(std::abs(fallback.corners[0].x - coarse.corners[0].x) < 0.01F);
+}
+
 }  // namespace
 
 int main() {
@@ -231,6 +329,7 @@ int main() {
     TestReappearanceCancelsRemovalCountdown();
     TestClockwiseDetectionRemap();
     TestStructuredFeedbackProtocol();
+    TestMedianCornersAndRefiner();
     std::cout << "paper stability tests passed\n";
     return 0;
 }

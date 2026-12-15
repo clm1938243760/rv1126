@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "docaligner_rknn.h"
 
@@ -50,6 +51,8 @@ public:
                                 const PaperDetection& detection);
     void SetRemovalSpan(std::uint64_t span_ns);
     PaperState state() const;
+    bool has_corner_history() const;
+    std::array<PointF, 4> MedianCorners() const;
 
 private:
     struct Geometry {
@@ -84,6 +87,7 @@ private:
     double last_area_change_ = 0.0;
     std::array<PointF, 4> corner_minimum_{};
     std::array<PointF, 4> corner_maximum_{};
+    std::vector<std::array<PointF, 4>> corner_history_;
 };
 
 }  // namespace rk3568_camera
